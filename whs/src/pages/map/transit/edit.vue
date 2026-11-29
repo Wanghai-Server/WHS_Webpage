@@ -669,9 +669,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Top_navbar />
+  <!-- 保存请求期间整页只读：inert 会同时阻止点击、拖拽、输入与键盘聚焦 -->
+  <!-- Top_navbar 是多根节点组件，属性不会自动落到 <header>，所以外面包一层 -->
+  <div class="edit-nav-inert" :inert="saving || undefined">
+    <Top_navbar />
+  </div>
 
-  <main class="edit-page">
+  <main class="edit-page" :inert="saving || undefined">
     <header class="edit-head">
       <div class="head-left">
         <RouterLink to="/map/transit" class="btn-ghost back-btn">
@@ -691,11 +695,19 @@ onBeforeUnmount(() => {
         <button type="button" class="btn-ghost" @click="openHistory">
           <History :size="15" /> {{ t('transit.edit.history') }}
         </button>
-        <button type="button" class="btn-ghost" :disabled="!dirty" @click="resetDoc">
+        <button type="button" class="btn-ghost" :disabled="saving || !dirty" @click="resetDoc">
           <RotateCcw :size="15" /> {{ t('transit.edit.reset') }}
         </button>
-        <button type="button" class="btn-primary" :disabled="saving || !dirty" @click="save()">
-          <Save :size="15" /> {{ saving ? t('transit.edit.saving') : t('transit.edit.save') }}
+        <button
+          type="button"
+          class="btn-primary"
+          :disabled="saving || !dirty"
+          :aria-busy="saving"
+          @click="save()"
+        >
+          <span v-if="saving" class="spinner save-spinner" aria-hidden="true"></span>
+          <Save v-else :size="15" />
+          {{ t('transit.edit.save') }}
         </button>
       </div>
     </header>
@@ -1066,7 +1078,7 @@ onBeforeUnmount(() => {
     />
   </main>
 
-  <Page_footer />
+  <Page_footer :inert="saving || undefined" />
 </template>
 
 <style scoped>
@@ -1075,6 +1087,13 @@ onBeforeUnmount(() => {
   margin: 0 auto;
   /* 顶部留出固定导航胶囊的高度 */
   padding: 84px 20px 48px;
+}
+
+/* 保存请求进行中：整页（导航 / 编辑器 / 页脚）不可交互，指针显示忙碌状态 */
+.edit-page[inert],
+.edit-nav-inert[inert],
+.footer[inert] {
+  cursor: progress;
 }
 
 .edit-head {
@@ -1161,6 +1180,13 @@ onBeforeUnmount(() => {
   border: 1px solid rgba(var(--text-color-rgb), 0.14);
   border-radius: 9px;
   outline: none;
+}
+
+/* 保存中：用全局 spinner 替换保存图标，尺寸与图标一致；间距交给按钮的 flex gap */
+.head-actions .save-spinner {
+  width: 15px;
+  height: 15px;
+  margin-right: 0;
 }
 
 .edit-error {

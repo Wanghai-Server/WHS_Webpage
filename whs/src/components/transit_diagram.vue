@@ -28,6 +28,8 @@ const containerEl = ref(null)
 const hovered = ref(null)
 const tooltip = ref(null)
 const viewBox = ref({ x: 0, y: 0, w: 800, h: 500 })
+// 搜索/列表定位到站点时，放大到约 2px/示意图单位（站名字号约 26px），兼顾可读与上下文
+const FOCUS_SCALE = 2
 let drag = null
 let animation = null
 let lastBoundsKey = ''
@@ -235,6 +237,30 @@ function zoom(factor, clientX, clientY, animate = false) {
   if (animate) tweenTo(target, 180)
   else viewBox.value = target
 }
+
+/**
+ * 把视野缓动到指定站点：供搜索命中、线路卡片里的站名等「非图上直接点击」的选中使用。
+ * 按当前渲染尺度放大到 FOCUS_SCALE（约 2px/单位）；已经比这更放大时只平移不缩小。
+ */
+function focusStation(id) {
+  const station = stations.value.find((item) => item.id === id)
+  if (!station || !svgEl.value) return
+  const rect = svgEl.value.getBoundingClientRect()
+  const box = viewBox.value
+  const scale = Math.min(rect.width / box.w, rect.height / box.h)
+  if (!scale) return
+  const factor = Math.max(1, FOCUS_SCALE / scale)
+  const width = Math.max(40, box.w / factor)
+  const ratio = width / box.w
+  tweenTo({
+    x: station.sx - width / 2,
+    y: station.sy - (box.h * ratio) / 2,
+    w: width,
+    h: box.h * ratio,
+  }, 320)
+}
+
+defineExpose({ focusStation })
 
 function onWheel(event) {
   if (!props.interactive) return
