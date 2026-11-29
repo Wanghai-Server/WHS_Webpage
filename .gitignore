@@ -6,3 +6,4 @@ venv/
 __pycache__/
 /.dsh-vision-toolkit
 /logs/
+/.dsh-verify
