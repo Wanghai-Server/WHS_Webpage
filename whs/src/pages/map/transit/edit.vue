@@ -12,7 +12,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { onBeforeRouteLeave } from 'vue-router'
 import {
-  ArrowDown, ArrowLeft, ArrowUp, ChevronDown, History, MapPin, Plus, RotateCcw, Save, Search, Trash2, X,
+  ArrowDown, ArrowLeft, ArrowUp, ChevronDown, ChevronLeft, ChevronRight, History, MapPin, Plus, RotateCcw, Save, Search, Trash2, X,
 } from 'lucide-vue-next'
 import Top_navbar from '../../../components/top_navbar.vue'
 import Page_footer from '../../../components/page_footer.vue'
@@ -53,6 +53,16 @@ const resolvedChoices = ref([])
 const showHistory = ref(false)
 const versions = ref([])
 const historyLoading = ref(false)
+// 当前线上版本 id：该行不提供回退（回退它会原地生成一个无意义的新版本）
+const historyCurrentId = ref('')
+// 版本历史表格分页（与管理端用户列表一致：每页 10 条，本地切页，接口一次返回全部版本）
+const historyPage = ref(1)
+const HISTORY_PAGE_SIZE = 10
+const historyTotalPages = computed(() => Math.max(1, Math.ceil(versions.value.length / HISTORY_PAGE_SIZE)))
+const historyPageItems = computed(() => versions.value.slice(
+  (historyPage.value - 1) * HISTORY_PAGE_SIZE,
+  historyPage.value * HISTORY_PAGE_SIZE,
+))
 const pickerOpen = ref(false)
 const pickTarget = ref('station')
 const addStationOpen = ref(false)
@@ -573,13 +583,19 @@ async function forceMerge() {
 async function openHistory() {
   showHistory.value = true
   historyLoading.value = true
+  historyPage.value = 1
   try {
     const res = await fetch('/api/map/transit/versions')
     const body = await res.json().catch(() => ({}))
     versions.value = body.versions || []
+    historyCurrentId.value = body.current || versions.value[0]?.id || ''
   } finally {
     historyLoading.value = false
   }
+}
+
+function historyGoPage(next) {
+  historyPage.value = Math.min(Math.max(1, next), historyTotalPages.value)
 }
 
 async function resetDoc() {
@@ -603,6 +619,8 @@ async function resetDoc() {
 }
 
 async function rollback(version) {
+  // 当前版本不允许回退：没有意义，且会生成一个完全相同的新版本
+  if (!version || version.id === historyCurrentId.value) return
   if (dirty.value) {
     const keep = await dialog.confirm({
       title: t('transit.edit.unsavedTitle'),
@@ -975,30 +993,90 @@ onBeforeUnmount(() => {
     </div>
 
     <Transition name="dialog-fade">
-    <div v-if="showHistory" class="modal-overlay is-glass" @click.self="showHistory = false">
-      <section class="modal dialog">
-        <header class="modal-head">
-          <h2>{{ t('transit.edit.historyTitle') }}</h2>
-          <button type="button" class="icon-btn" @click="showHistory = false"><X :size="16" /></button>
-        </header>
-        <div v-if="historyLoading" class="modal-state">{{ t('transit.loading') }}</div>
-        <ul v-else class="version-list">
-          <li v-for="(version, index) in versions" :key="version.id">
-            <div class="version-main">
-              <span class="version-id">{{ version.id }}</span>
-              <span v-if="index === 0" class="version-current">{{ t('transit.edit.currentVersion') }}</span>
-              <span class="version-summary">{{ version.summary }}</span>
-            </div>
-            <div class="version-meta">
-              <span>{{ (version.created_at || '').slice(0, 19).replace('T', ' ') }}</span>
-              <span>{{ version.author?.name || '—' }}</span>
-              <span>{{ version.stats?.lines }} / {{ version.stats?.stations }}</span>
-            </div>
-            <button type="button" class="btn-ghost" :disabled="saving" @click="rollback(version)">
-              <RotateCcw :size="13" /> {{ t('transit.edit.rollback') }}
+    <div v-if="showHistory" class="history-overlay" @click.self="showHistory = false">
+      <section class="history-panel">
+        <header class="history-panel-head">
+          <h2 class="history-panel-title">{{ t('transit.edit.historyTitle') }}</h2>
+          <div class="history-panel-tools">
+            <span v-if="!historyLoading && versions.length" class="history-panel-count">
+              {{ t('transit.edit.historyCount', { count: versions.length }) }}
+            </span>
+            <button type="button" class="history-panel-close" :aria-label="t('transit.close')" @click="showHistory = false">
+              <X :size="18" />
             </button>
-          </li>
-        </ul>
+          </div>
+        </header>
+        <div class="history-panel-body">
+          <div v-if="historyLoading" class="history-table-empty">{{ t('transit.loading') }}</div>
+          <div v-else-if="!versions.length" class="history-table-empty">{{ t('transit.edit.historyEmpty') }}</div>
+          <div v-else class="history-table-scroll">
+            <table class="history-table">
+              <thead>
+                <tr>
+                  <th>{{ t('transit.edit.version') }}</th>
+                  <th>{{ t('transit.edit.summary') }}</th>
+                  <th>{{ t('transit.edit.time') }}</th>
+                  <th>{{ t('transit.edit.author') }}</th>
+                  <th class="num">{{ t('transit.edit.lines') }}</th>
+                  <th class="num">{{ t('transit.edit.stations') }}</th>
+                  <th class="th-actions">{{ t('transit.edit.actions') }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="version in historyPageItems" :key="version.id">
+                  <td class="version-cell">
+                    <code class="version-id">{{ version.id }}</code>
+                    <span v-if="version.id === historyCurrentId" class="version-current">{{ t('transit.edit.currentVersion') }}</span>
+                  </td>
+                  <td class="version-summary" :title="version.summary || ''">{{ version.summary || '—' }}</td>
+                  <td class="version-time">{{ (version.created_at || '').slice(0, 19).replace('T', ' ') }}</td>
+                  <td class="version-author">{{ version.author?.name || '—' }}</td>
+                  <td class="num">{{ version.stats?.lines ?? '—' }}</td>
+                  <td class="num">{{ version.stats?.stations ?? '—' }}</td>
+                  <td>
+                    <div class="history-actions">
+                      <button
+                        type="button"
+                        class="history-action-btn"
+                        :disabled="saving || version.id === historyCurrentId"
+                        :title="version.id === historyCurrentId ? t('transit.edit.rollbackCurrent') : t('transit.edit.rollback')"
+                        :aria-label="version.id === historyCurrentId ? t('transit.edit.rollbackCurrent') : t('transit.edit.rollback')"
+                        @click="rollback(version)"
+                      >
+                        <RotateCcw :size="18" />
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div v-if="!historyLoading && versions.length" class="history-panel-foot">
+          <div class="history-pagination">
+            <button
+              type="button"
+              class="history-page-btn"
+              :aria-label="t('transit.edit.prevPage')"
+              :title="t('transit.edit.prevPage')"
+              :disabled="historyPage <= 1"
+              @click="historyGoPage(historyPage - 1)"
+            >
+              <ChevronLeft :size="18" />
+            </button>
+            <span class="history-page-info">{{ t('transit.edit.pageInfo', { page: historyPage, total: historyTotalPages }) }}</span>
+            <button
+              type="button"
+              class="history-page-btn"
+              :aria-label="t('transit.edit.nextPage')"
+              :title="t('transit.edit.nextPage')"
+              :disabled="historyPage >= historyTotalPages"
+              @click="historyGoPage(historyPage + 1)"
+            >
+              <ChevronRight :size="18" />
+            </button>
+          </div>
+        </div>
       </section>
     </div>
     </Transition>
@@ -1730,26 +1808,138 @@ onBeforeUnmount(() => {
   color: var(--links-color);
 }
 
-.version-list {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.version-list li {
+/* 版本历史：复刻管理端「用户管理」面板（overlay / panel-head / panel-body / panel-foot）
+   的结构与尺寸，表格与翻页栏也照搬管理端样式 */
+.history-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9500;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 9px 4px;
-  border-top: 1px solid rgba(var(--text-color-rgb), 0.08);
+  justify-content: center;
+  padding: 24px;
+  box-sizing: border-box;
+  background: rgba(0, 0, 0, 0.5);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
 }
 
-.version-main {
-  flex: 1;
+.history-panel {
+  width: min(960px, 100%);
+  max-height: calc(100vh - 48px);
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  color: var(--text-color);
+  background: var(--navbar-bg);
+  border: 1px solid rgba(148, 163, 184, 0.15);
+  border-radius: 16px;
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.2);
+}
+
+.history-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--links-color);
+}
+
+.history-panel-title {
+  margin: 0;
+  flex-shrink: 0;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.history-panel-tools {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: 1 1 auto;
   min-width: 0;
+}
+
+.history-panel-count {
+  font-size: 13px;
+  white-space: nowrap;
+  color: var(--links-color);
+}
+
+.history-panel-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  color: var(--links-color);
+  cursor: pointer;
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+}
+
+.history-panel-close:hover {
+  color: var(--text-color);
+  background: var(--float-bg);
+}
+
+.history-panel-body {
+  flex: 0 0 auto;
+  padding: 16px 20px;
+}
+
+.history-table-empty {
+  padding: 32px 0;
+  text-align: center;
+  color: var(--links-color);
+}
+
+.history-table-scroll {
+  overflow-x: auto;
+}
+
+.history-table {
+  width: 100%;
+  border-collapse: collapse;
+  min-width: 820px;
+}
+
+.history-table th {
+  padding: 10px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+  color: var(--links-color);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.history-table td {
+  padding: 10px 12px;
+  font-size: 13px;
+  vertical-align: middle;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.history-table .num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.history-table .th-actions {
+  text-align: right;
+}
+
+.version-cell {
+  white-space: nowrap;
 }
 
 .version-id {
@@ -1758,28 +1948,96 @@ onBeforeUnmount(() => {
 }
 
 .version-current {
-  align-self: flex-start;
+  margin-left: 6px;
   padding: 1px 6px;
   font-size: 10px;
+  white-space: nowrap;
   color: var(--notice-color);
   border: 1px solid var(--notice-color);
   border-radius: 999px;
 }
 
 .version-summary {
-  font-size: 13px;
+  max-width: 300px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.version-meta {
+.version-time,
+.version-author {
+  white-space: nowrap;
+}
+
+.history-actions {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: 11px;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.history-action-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
   color: var(--links-color);
-  text-align: right;
+  cursor: pointer;
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.history-action-btn:hover {
+  color: var(--text-color);
+  background: var(--float-bg);
+}
+
+.history-action-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.history-panel-foot {
+  flex-shrink: 0;
+  padding: 10px 20px;
+  border-top: 1px solid var(--links-color);
+}
+
+.history-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+}
+
+.history-page-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  color: var(--links-color);
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 10px;
+}
+
+.history-page-btn:hover:not(:disabled) {
+  background: var(--float-bg);
+}
+
+.history-page-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.history-page-info {
+  font-size: 14px;
+  color: var(--links-color);
 }
 
 .conflict-list {
