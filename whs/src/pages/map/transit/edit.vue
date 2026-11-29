@@ -8,7 +8,7 @@
  * - 「强制并入」仅 can_force（permission ≥ 4）；
  * - 车站坐标可「从地图取点」：内嵌 BlueMap iframe，读相机 hash。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { onBeforeRouteLeave } from 'vue-router'
 import {
@@ -20,6 +20,7 @@ import TransitDiagram from '../../../components/transit_diagram.vue'
 import TransitPicker from '../../../components/transit_picker.vue'
 import Markdown_editer from '../../../components/markdown_editer.vue'
 import Status_dropdown from '../../../components/status_dropdown.vue'
+import Tabs from '../../../components/tabs.vue'
 import { useAuth } from '../../../composables/useAuth'
 import { useDialogBox } from '../../../composables/useDialogBox'
 import { useTips } from '../../../composables/useTips'
@@ -68,6 +69,7 @@ const pickTarget = ref('station')
 const addStationOpen = ref(false)
 const addStationQuery = ref('')
 const addStationPicked = ref([])
+const addStationSearchRef = ref(null)
 const isMobile = ref(false)
 const colorFamily = ref(0)
 
@@ -79,6 +81,11 @@ const statusOptions = computed(() => [
 ])
 const lines = computed(() => doc.value?.lines || [])
 const stations = computed(() => doc.value?.stations || [])
+// 线路 / 站点切换：复用站内通用 Tabs 导航（下划线 + 数量徽章）
+const listTabs = computed(() => [
+  { key: 'lines', label: t('transit.edit.lines'), count: lines.value.length },
+  { key: 'stations', label: t('transit.edit.stations'), count: stations.value.length },
+])
 const schematic = computed(() => (doc.value ? buildSchematic(doc.value, { locale: locale.value }) : null))
 const selectedLine = computed(() => (selection.value?.kind === 'line'
   ? lines.value.find((item) => item.id === selection.value.id) || null
@@ -143,7 +150,10 @@ function toSendable(value) {
   })
   clone.lines = (clone.lines || []).map((line) => {
     const ids = [...(line.stations || [])]
-    const adjacent = new Set(ids.slice(0, -1).map((id, index) => [id, ids[index + 1]].sort().join('|')))
+    const loop = line.loop === true
+    const pairs = ids.slice(0, -1).map((id, index) => [id, ids[index + 1]])
+    if (loop && ids.length >= 3) pairs.push([ids[ids.length - 1], ids[0]])
+    const adjacent = new Set(pairs.map((pair) => [...pair].sort().join('|')))
     const segments = (line.segments || [])
       .filter((seg) => seg.from && seg.to && adjacent.has([seg.from, seg.to].sort().join('|')))
       .map((seg) => ({ from: seg.from, to: seg.to, status: seg.status || 'open' }))
@@ -154,6 +164,7 @@ function toSendable(value) {
       type: 'rail',
       status: line.status || 'open',
       stations: ids,
+      ...(loop ? { loop: true } : {}),
       ...(segments.length ? { segments } : {}),
       ...(line.note?.zh || line.note?.en ? { note: line.note } : {}),
     }
@@ -325,6 +336,8 @@ function openAddStation() {
   addStationQuery.value = ''
   addStationPicked.value = []
   addStationOpen.value = true
+  // 弹窗打开后直接把焦点放到搜索框，方便直接输入筛选
+  nextTick(() => addStationSearchRef.value?.focus())
 }
 
 function toggleAddStation(id) {
@@ -383,6 +396,16 @@ const segmentOptions = computed(() => [
   ...statusOptions.value,
 ])
 
+// 线路的分段（相邻站对）：环线额外包含「尾站 → 首站」的收尾段
+const lineSegmentPairs = computed(() => {
+  const line = selectedLine.value
+  const ids = line?.stations || []
+  if (ids.length < 2) return []
+  const pairs = ids.slice(0, -1).map((id, index) => ({ from: id, to: ids[index + 1] }))
+  if (line?.loop === true && ids.length >= 3) pairs.push({ from: ids[ids.length - 1], to: ids[0] })
+  return pairs
+})
+
 function segmentStatus(from, to) {
   const line = selectedLine.value
   const key = [from, to].sort().join('|')
@@ -435,6 +458,7 @@ function validateLocal() {
     if (!line.name?.zh && !line.name?.en) return t('transit.edit.nameRequired')
     if (!/^#[0-9a-fA-F]{6}$/.test(line.color || '')) return t('transit.edit.errColor')
     if ((line.stations || []).length < 2) return t('transit.edit.errStations')
+    if (line.loop === true && (line.stations || []).length < 3) return t('transit.edit.errLoopStations')
   }
   for (const station of doc.value.stations) {
     if (!Array.isArray(station.pos) || station.pos.length !== 2 || !station.pos.every(Number.isInteger)) {
@@ -742,12 +766,7 @@ onBeforeUnmount(() => {
     <div v-else-if="doc" class="edit-grid" :class="{ 'no-detail': !showPanel }">
       <aside class="panel panel-list">
         <div class="panel-tabs">
-          <button type="button" :class="{ active: activeTab === 'lines' }" @click="activeTab = 'lines'">
-            {{ t('transit.edit.lines') }} <span>{{ lines.length }}</span>
-          </button>
-          <button type="button" :class="{ active: activeTab === 'stations' }" @click="activeTab = 'stations'">
-            {{ t('transit.edit.stations') }} <span>{{ stations.length }}</span>
-          </button>
+          <Tabs v-model="activeTab" :items="listTabs" />
         </div>
 
         <div v-if="activeTab === 'lines'" class="list-body">
@@ -877,7 +896,12 @@ onBeforeUnmount(() => {
               <Status_dropdown v-model="selectedLine.status" :options="statusOptions" variant="select" />
             </label>
           </div>
-          <div v-if="selectedLine.stations.length > 1" class="field segments-field">
+          <label class="field loop-field">
+            <input v-model="selectedLine.loop" type="checkbox" />
+            <span>{{ t('transit.edit.loop') }}</span>
+            <span class="loop-hint">{{ t('transit.edit.loopHint') }}</span>
+          </label>
+          <div v-if="lineSegmentPairs.length" class="field segments-field">
             <button type="button" class="segment-toggle" :aria-expanded="segmentsExpanded" @click="segmentsExpanded = !segmentsExpanded">
               <span>{{ t('transit.edit.segments') }}</span>
               <span v-if="selectedLine.segments?.length" class="segment-count">{{ selectedLine.segments.length }}</span>
@@ -885,17 +909,17 @@ onBeforeUnmount(() => {
             </button>
             <div v-show="segmentsExpanded" class="segment-list">
               <div
-                v-for="(id, index) in selectedLine.stations.slice(0, -1)"
-                :key="`${id}-${selectedLine.stations[index + 1]}`"
+                v-for="pair in lineSegmentPairs"
+                :key="`${pair.from}-${pair.to}`"
                 class="segment-row"
               >
-                <span class="segment-label">{{ stationName(stations.find((item) => item.id === id) || {}, locale) || id }} — {{ stationName(stations.find((item) => item.id === selectedLine.stations[index + 1]) || {}, locale) || selectedLine.stations[index + 1] }}</span>
+                <span class="segment-label">{{ stationName(stations.find((item) => item.id === pair.from) || {}, locale) || pair.from }} — {{ stationName(stations.find((item) => item.id === pair.to) || {}, locale) || pair.to }}</span>
                 <Status_dropdown
                   class="segment-select"
-                  :model-value="segmentStatus(id, selectedLine.stations[index + 1])"
+                  :model-value="segmentStatus(pair.from, pair.to)"
                   :options="segmentOptions"
                   variant="select"
-                  @update:model-value="setSegmentStatus(id, selectedLine.stations[index + 1], $event)"
+                  @update:model-value="setSegmentStatus(pair.from, pair.to, $event)"
                 />
               </div>
             </div>
@@ -1122,7 +1146,11 @@ onBeforeUnmount(() => {
         <p class="hint-text">{{ t('transit.edit.addStationHint') }}</p>
         <label class="search-field">
           <Search :size="14" aria-hidden="true" />
-          <input v-model="addStationQuery" :placeholder="t('transit.edit.addStationSearch')" />
+          <input
+            ref="addStationSearchRef"
+            v-model="addStationQuery"
+            :placeholder="t('transit.edit.addStationSearch')"
+          />
         </label>
         <ul v-if="filteredAddable.length" class="add-station-list">
           <li v-for="station in filteredAddable" :key="station.id">
@@ -1335,32 +1363,17 @@ onBeforeUnmount(() => {
   text-align: center;
 }
 
-.panel-tabs {
+/* 线路 / 站点切换：复用通用 Tabs 组件，这里只把它铺满列表面板、缩到面板字号 */
+.panel-tabs :deep(.tabs) {
   display: flex;
-  border-bottom: 1px solid rgba(var(--text-color-rgb), 0.1);
+  width: 100%;
 }
 
-.panel-tabs button {
+.panel-tabs :deep(.tabs-item) {
   flex: 1;
-  padding: 10px 8px;
+  justify-content: center;
+  padding: 10px 6px;
   font-size: 13px;
-  font-weight: 600;
-  color: var(--links-color);
-  cursor: pointer;
-  background: transparent;
-  border: 0;
-  border-bottom: 2px solid transparent;
-}
-
-.panel-tabs button.active {
-  color: var(--text-color);
-  border-bottom-color: var(--notice-color);
-}
-
-.panel-tabs span {
-  margin-left: 4px;
-  font-size: 11px;
-  opacity: 0.7;
 }
 
 .list-body {
@@ -1573,6 +1586,29 @@ onBeforeUnmount(() => {
 
 .field-row .field {
   flex: 1;
+}
+
+/* 环线开关：复选框 + 标题 + 说明同一行 */
+.loop-field {
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.loop-field input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  cursor: pointer;
+  accent-color: var(--notice-color);
+}
+
+.loop-hint {
+  font-size: 11px;
+  color: var(--links-color);
+  opacity: 0.8;
 }
 
 .input {
