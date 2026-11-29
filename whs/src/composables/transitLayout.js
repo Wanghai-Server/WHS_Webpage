@@ -52,6 +52,16 @@ function snappedBridge(a, b) {
   return best ? [best.corner] : []
 }
 
+/** a → b 是否已经落在 15° 网格方向上：是就不需要再补拐点（否则会给相邻站补出小折角）。 */
+function alignedSegment(a, b) {
+  if (!a || !b) return true
+  const dx = b[0] - a[0]
+  const dy = b[1] - a[1]
+  if (Math.hypot(dx, dy) < 0.01) return true
+  const [ux, uy] = snapVector(dx, dy)
+  return Math.abs(dx * uy - dy * ux) < 2
+}
+
 /** 把折线点转成带圆角的 SVG path。`stationIndexes` 里的拐点用更小的半径。 */
 function roundedPath(points, stationIndexes) {
   if (!points.length) return ''
@@ -164,14 +174,46 @@ export function buildSchematic(data, options = {}) {
     const stationIndexes = new Set()
     let previous = null
 
+    // 只保留数据里真实存在的站，保持 line.stations 的顺序
+    const entries = []
     for (const stationId of line.stations) {
       const station = byId.get(stationId)
-      if (!station) continue
+      if (station) entries.push({ stationId, station })
+    }
+
+    // 换乘锚点：线路前面的站还没放置、后面的站却已由别的线路放置时（典型：
+    // 两条线共用终点站），从锚点沿真实方向把前面的站反推出来。否则整条线会从
+    // 原点另起、最后再用折线桥接回合，同一方向的连续站就被画成折线。
+    const anchorIndex = entries.findIndex((item) => placed.has(item.stationId))
+    const backPoints = new Map()
+    if (anchorIndex > 0) {
+      let next = [...placed.get(entries[anchorIndex].stationId)]
+      for (let i = anchorIndex - 1; i >= 0; i -= 1) {
+        const from = entries[i].station
+        const to = entries[i + 1].station
+        const dir = snapVector(to.pos[0] - from.pos[0], to.pos[1] - from.pos[1])
+        let point = [next[0] - dir[0] * step, next[1] - dir[1] * step]
+        let guard = 0
+        // 反推的格位若已被别的线路占用，继续沿反方向跨格，保持同一直线
+        while (occupied.has(keyOf(point)) && guard < 12) {
+          point = [point[0] - dir[0] * step, point[1] - dir[1] * step]
+          guard += 1
+        }
+        backPoints.set(entries[i].stationId, point)
+        occupied.set(keyOf(point), entries[i].stationId)
+        next = point
+      }
+    }
+
+    for (const { stationId, station } of entries) {
       if (!stationLines.has(stationId)) stationLines.set(stationId, [])
       stationLines.get(stationId).push(line.id)
 
       let point = placed.get(stationId)
-      if (!point) {
+      if (!point && backPoints.has(stationId)) {
+        point = backPoints.get(stationId)
+        placed.set(stationId, point)
+      } else if (!point) {
         const dir = previous ? snapVector(station.pos[0] - previous.pos[0], station.pos[1] - previous.pos[1]) : [1, 0]
         const base = points.length ? points[points.length - 1] : [0, 0]
         // 沿当前方向找空位：遇到别的线路已占用的站时继续向前跨一格，
@@ -187,7 +229,8 @@ export function buildSchematic(data, options = {}) {
         }
         placed.set(stationId, point)
         occupied.set(keyOf(point), stationId)
-      } else if (points.length) {
+      } else if (points.length && !alignedSegment(points[points.length - 1], point)) {
+        // 只有直接连线不在 15° 网格上时才补拐点；相邻 / 共线的换乘站不再补出小折角
         points.push(...snappedBridge(points[points.length - 1], point))
       }
 

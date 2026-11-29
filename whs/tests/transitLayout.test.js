@@ -107,3 +107,52 @@ test('拖站名只改 label_offset，不改变路线包围盒', () => {
   assert.deepEqual(after.routeBounds, before.routeBounds)
   assert.notDeepEqual(after.bounds, before.bounds)
 })
+
+test('共用终点站的线路从换乘锚点反推，不把同向站画成折线', () => {
+  // 线上真实数据形状：S1 的 5 站同向排列，末站「合欢半岛」同时是 1号线的首站，
+  // 先被 1号线放在 (76, 0)。旧逻辑让 S1 前四站从原点另起、再用折线桥接回合。
+  const shared = {
+    lines: [
+      { id: 'l2', name: { zh: '1号线' }, color: '#8b5cf6', status: 'open', stations: ['hub', 'm1', 'm2'] },
+      { id: 's1', name: { zh: 'S1号线' }, color: '#ef4444', status: 'open', stations: ['a', 'b', 'c', 'hub'] },
+    ],
+    stations: [
+      { id: 'hub', name: { zh: '合欢半岛' }, pos: [0, 0] },
+      { id: 'm1', name: { zh: '南一' }, pos: [0, 500] },
+      { id: 'm2', name: { zh: '南二' }, pos: [0, 900] },
+      { id: 'a', name: { zh: '北一' }, pos: [0, -1500] },
+      { id: 'b', name: { zh: '北二' }, pos: [0, -1000] },
+      { id: 'c', name: { zh: '北三' }, pos: [0, -500] },
+    ],
+  }
+  const result = buildSchematic(shared, { locale: 'zh' })
+  const s1 = ['a', 'b', 'c', 'hub'].map((id) => result.stations.find((item) => item.id === id))
+  assert.ok(s1.every((item) => Math.abs(item.sx - s1[0].sx) < 0.01), '同向的连续站保持同一 X')
+  assert.deepEqual(s1.map((item) => item.sy), [s1[0].sy, s1[0].sy + 76, s1[0].sy + 152, s1[0].sy + 228])
+  const line = result.lines.find((item) => item.id === 's1')
+  assert.ok(!line.path.includes('Q'), '共线站之间不再补拐点')
+  const hub = result.stations.find((item) => item.id === 'hub')
+  assert.equal(hub.transfer, true, '换乘站仍由先处理的线路定位')
+  assert.deepEqual(hub.lines.sort(), ['l2', 's1'])
+})
+
+test('换乘站与前一站相邻共线时不再补桥接拐点', () => {
+  const adjacent = {
+    lines: [
+      { id: 'l0', name: { zh: '0' }, color: '#111111', status: 'open', stations: ['a', 'hub'] },
+      { id: 'l1', name: { zh: '1' }, color: '#222222', status: 'open', stations: ['x', 'hub'] },
+    ],
+    stations: [
+      { id: 'a', name: { zh: 'A' }, pos: [0, 0] },
+      { id: 'hub', name: { zh: 'H' }, pos: [100, 0] },
+      { id: 'x', name: { zh: 'X' }, pos: [100, -100] },
+    ],
+  }
+  const result = buildSchematic(adjacent, { locale: 'zh' })
+  const line = result.lines.find((item) => item.id === 'l1')
+  assert.ok(!line.path.includes('Q'), '相邻共线的换乘站之间不应出现补角')
+  const x = result.stations.find((item) => item.id === 'x')
+  const hub = result.stations.find((item) => item.id === 'hub')
+  assert.equal(x.sx, hub.sx)
+  assert.equal(x.sy + 76, hub.sy)
+})
