@@ -52,7 +52,7 @@ Y_SOURCES = ("explicit", "picked")
 # 坐标范围与 Minecraft 世界边界一致
 _POS_LIMIT = 30_000_000
 
-LINE_FIELDS = ("name", "color", "type", "status", "note", "stations", "segments")
+LINE_FIELDS = ("name", "color", "type", "status", "note", "stations", "segments", "loop")
 STATION_FIELDS = ("name", "pos", "y", "y_source", "tags", "note", "label_offset")
 
 
@@ -270,6 +270,11 @@ def validate_data(raw, *, require_lines: bool = False) -> tuple[dict, list[str]]
         if status not in LINE_STATUS:
             _fail(where, f"status 只能是 {'/'.join(LINE_STATUS)}")
 
+        # 环线：首尾相连，渲染时最后一段接回第一个站（站 id 不重复，靠这个标记闭合）
+        loop = item.get("loop", False)
+        if not isinstance(loop, bool):
+            _fail(where, "loop 必须是布尔值")
+
         sequence = item.get("stations")
         if not isinstance(sequence, list) or len(sequence) < 2:
             _fail(where, "stations 必须是至少 2 个站 id 的数组")
@@ -286,12 +291,18 @@ def validate_data(raw, *, require_lines: bool = False) -> tuple[dict, list[str]]
             clean.append(sid)
             used.setdefault(sid, []).append(lid)
 
+        if loop and len(clean) < 3:
+            _fail(where, "环线至少需要 3 个车站")
+
         raw_segments = item.get("segments")
         segments: list[dict] = []
         if raw_segments is not None:
             if not isinstance(raw_segments, list):
                 _fail(f"{where}.segments", "segments 必须是数组")
             adjacent = {frozenset((clean[pos], clean[pos + 1])) for pos in range(len(clean) - 1)}
+            if loop:
+                # 环线的尾站与首站也算相邻，可为收尾段单独设置运营状态
+                adjacent.add(frozenset((clean[-1], clean[0])))
             seen_pairs: set = set()
             for index, seg in enumerate(raw_segments):
                 seg_where = f"{where}.segments[{index}]"
@@ -322,6 +333,8 @@ def validate_data(raw, *, require_lines: bool = False) -> tuple[dict, list[str]]
             "status": status,
             "stations": clean,
         }
+        if loop:
+            line["loop"] = True
         if segments:
             line["segments"] = segments
         if item.get("note") is not None:

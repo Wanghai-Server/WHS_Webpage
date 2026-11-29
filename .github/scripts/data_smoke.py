@@ -747,6 +747,55 @@ def check_transit() -> None:
         else:
             fail("同一区段重复设置未被拒绝")
 
+        # 11f. 环线：loop 布尔字段、至少 3 站、收尾段可设置；非环线不允许首尾区段
+        loop_case = make_data()
+        loop_case["stations"].append({"id": "c", "name": {"zh": "丙", "en": "C"}, "pos": [100, 100]})
+        loop_case["lines"][0]["stations"] = ["a", "b", "c"]
+        loop_case["lines"][0]["loop"] = True
+        loop_case["lines"][0]["segments"] = [{"from": "c", "to": "a", "status": "building"}]
+        normalized_loop, _ = validate_data(loop_case, require_lines=True)
+        check(normalized_loop["lines"][0].get("loop") is True, "环线标记 loop 被保留")
+        check(normalized_loop["lines"][0]["segments"][0]["status"] == "building",
+              "环线收尾段可单独设置运营状态")
+
+        bad_loop = make_data()
+        bad_loop["lines"][0]["loop"] = "yes"
+        try:
+            validate_data(bad_loop, require_lines=True)
+        except TransitConfigError:
+            ok("环线 loop 非布尔值被拒绝")
+        else:
+            fail("环线 loop 非布尔值未被拒绝")
+
+        short_loop = make_data()
+        short_loop["lines"][0]["loop"] = True
+        try:
+            validate_data(short_loop, require_lines=True)
+        except TransitConfigError:
+            ok("环线少于 3 个站被拒绝")
+        else:
+            fail("环线少于 3 个站未被拒绝")
+
+        open_closing = make_data()
+        open_closing["stations"].append({"id": "c", "name": {"zh": "丙", "en": "C"}, "pos": [100, 100]})
+        open_closing["lines"][0]["stations"] = ["a", "b", "c"]
+        open_closing["lines"][0]["segments"] = [{"from": "c", "to": "a", "status": "open"}]
+        try:
+            validate_data(open_closing, require_lines=True)
+        except TransitConfigError:
+            ok("非环线的首尾区段被拒绝")
+        else:
+            fail("非环线的首尾区段未被拒绝")
+
+        _, loop_base, _ = load_current(path)
+        loop_submitted = submit(normalized_loop, base_version=loop_base,
+                                author={"uid": 1, "name": "ci"}, summary="环线", path=path)
+        check(loop_submitted["created"] is True, "环线数据可以提交")
+        reloaded_loop, _, _ = load_current(path)
+        check(reloaded_loop["lines"][0].get("loop") is True, "环线提交后可回读 loop")
+        check(reloaded_loop["lines"][0]["segments"][0]["status"] == "building",
+              "环线收尾段提交后可回读")
+
         # 12. 单版本过大：拒绝且不写盘（避免每次提交都触发全量重写）
         huge = make_data()
         huge["note"] = {"zh": "x" * (MAX_BYTES // 4 + 64), "en": "x"}

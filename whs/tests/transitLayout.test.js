@@ -56,13 +56,78 @@ test('分段运营：相邻区段按段拆 path，未设置区段沿用整线状
   assert.equal(line2.segmentPaths.length, 2, '没有分段设置也按站间拆 path')
 })
 
+/** 解析弧线 path：起止角度（度）与扫过的角度。 */
+function arcGeometry(arcPath) {
+  const nums = (arcPath.match(/-?\d+(?:\.\d+)?/g) || []).map(Number)
+  // M x0 y0 A rx ry rot largeArc sweep x1 y1
+  const start = (Math.atan2(nums[1], nums[0]) * 180) / Math.PI
+  const end = (Math.atan2(nums[8], nums[7]) * 180) / Math.PI
+  let sweep = end - start
+  while (sweep <= 0) sweep += 360
+  return {
+    start: ((start % 360) + 360) % 360,
+    end: ((end % 360) + 360) % 360,
+    sweep,
+  }
+}
+
+/** 每条弧等长、箭头之间留等宽缝隙。 */
+function assertEqualArcsWithGaps(arcs, count) {
+  const slot = 360 / count
+  const geometry = arcs.map((arc) => arcGeometry(arc.path)).sort((a, b) => a.start - b.start)
+  for (const item of geometry) {
+    assert.ok(Math.abs(item.sweep - slot * 0.84) < 1.5, `${count} 线时每段弧约占 ${(slot * 0.84).toFixed(1)}°`)
+    assert.ok(item.sweep < slot - 1, '弧长必须小于等分角，给箭头之间留出缝隙')
+  }
+  for (let index = 0; index < geometry.length; index += 1) {
+    const current = geometry[index]
+    const next = geometry[(index + 1) % geometry.length]
+    const gap = (next.start - current.end + 360) % 360
+    assert.ok(gap > 2, '相邻箭头之间要有可见缝隙')
+    assert.ok(Math.abs(gap - slot * 0.16) < 1.5, `${count} 线时缝隙约占 ${(slot * 0.16).toFixed(1)}°`)
+  }
+  for (const arc of arcs) {
+    assert.ok(arc.path.startsWith('M '), '弧线是 path')
+    assert.ok(arc.head.endsWith('Z'), '箭头是闭合多边形')
+    const nums = (arc.head.match(/-?\d+(?:\.\d+)?/g) || []).map(Number)
+    assert.equal(nums.length, 8, '燕尾箭头由 4 个点组成（尖 + 两翼 + 凹口）')
+    const tip = [nums[0], nums[1]]
+    const barbMid = [(nums[2] + nums[6]) / 2, (nums[3] + nums[7]) / 2]
+    assert.ok(Math.hypot(tip[0] - barbMid[0], tip[1] - barbMid[1]) >= 3, '箭头头部要足够醒目')
+  }
+}
+
 test('换乘站弧形箭头：两条弧线带箭头，颜色取线路色', () => {
   const arcs = transferArcs(schematic.stations.find((item) => item.id === 'hub'), schematic.lines)
   assert.equal(arcs.length, 2)
   assert.deepEqual(arcs.map((arc) => arc.color).sort(), ['#2f7fe0', '#e04f5f'])
-  for (const arc of arcs) {
-    assert.ok(arc.path.startsWith('M '), '弧线是 path')
-    assert.ok(arc.head.endsWith('Z'), '箭头是闭合三角形')
+  assertEqualArcsWithGaps(arcs, 2)
+})
+
+test('换乘箭头按线路数等分并留缝：三线、四线、五线', () => {
+  const makeCase = (colors) => ({
+    lines: colors.map((color, index) => ({
+      id: `l${index}`,
+      name: { zh: `${index}号线` },
+      color,
+      status: 'open',
+      stations: ['h'],
+    })),
+    stations: [{ id: 'h', name: { zh: '枢纽' }, pos: [0, 0] }],
+  })
+
+  for (const colors of [
+    ['#111111', '#222222', '#333333'],
+    ['#111111', '#222222', '#333333', '#444444'],
+    ['#111111', '#222222', '#333333', '#444444', '#555555'],
+  ]) {
+    const result = buildSchematic(makeCase(colors), { locale: 'zh' })
+    const hub = result.stations.find((item) => item.id === 'h')
+    assert.equal(hub.transfer, true)
+    const arcs = transferArcs(hub, result.lines)
+    assert.equal(arcs.length, colors.length)
+    assert.deepEqual(arcs.map((arc) => arc.color), colors)
+    assertEqualArcsWithGaps(arcs, colors.length)
   }
 })
 
@@ -155,4 +220,68 @@ test('换乘站与前一站相邻共线时不再补桥接拐点', () => {
   const hub = result.stations.find((item) => item.id === 'hub')
   assert.equal(x.sx, hub.sx)
   assert.equal(x.sy + 76, hub.sy)
+})
+
+test('多条线路共用同一相邻站对时，区段弯开避免完全重合', () => {
+  const shared = {
+    lines: [
+      { id: 'blue', name: { zh: '蓝' }, color: '#2f7fe0', status: 'open', stations: ['n', 's'] },
+      { id: 'olive', name: { zh: '橄榄' }, color: '#8ba32a', status: 'open', stations: ['w', 'n', 's'] },
+    ],
+    stations: [
+      { id: 'w', name: { zh: '西' }, pos: [-1000, 0] },
+      { id: 'n', name: { zh: '北' }, pos: [0, 0] },
+      { id: 's', name: { zh: '南' }, pos: [0, 1000] },
+    ],
+  }
+  const result = buildSchematic(shared, { locale: 'zh' })
+  const segments = []
+  for (const line of result.lines) {
+    const seg = line.segmentPaths.find((item) => [item.from, item.to].sort().join('|') === 'n|s')
+    if (seg) segments.push({ line: line.id, path: seg.path })
+  }
+  assert.equal(segments.length, 2, '两条线都有这一段')
+  assert.ok(segments.every((seg) => seg.path.includes('Q')), '共用区段应弯开')
+  const nums = segments.map((seg) => (seg.path.match(/-?\d+(?:\.\d+)?/g) || []).map(Number))
+  assert.deepEqual([nums[0][0], nums[0][1]], [nums[1][0], nums[1][1]], '起点仍是同一个换乘站')
+  assert.deepEqual([nums[0][4], nums[0][5]], [nums[1][4], nums[1][5]], '终点仍是同一个换乘站')
+  const gap = Math.hypot(nums[0][2] - nums[1][2], nums[0][3] - nums[1][3])
+  assert.ok(gap > 5, '两条线中段应拉开可见间距')
+})
+test('环线：首尾闭合补收尾段，分段包含尾站 → 首站', () => {
+  const loop = {
+    lines: [
+      {
+        id: 'r1',
+        name: { zh: '环线', en: 'Loop' },
+        color: '#2f7fe0',
+        status: 'open',
+        loop: true,
+        stations: ['a', 'b', 'c', 'd'],
+        segments: [{ from: 'd', to: 'a', status: 'building' }],
+      },
+    ],
+    stations: [
+      { id: 'a', name: { zh: '甲', en: 'A' }, pos: [0, 0] },
+      { id: 'b', name: { zh: '乙', en: 'B' }, pos: [1000, 0] },
+      { id: 'c', name: { zh: '丙', en: 'C' }, pos: [1000, 1000] },
+      { id: 'd', name: { zh: '丁', en: 'D' }, pos: [0, 1000] },
+    ],
+  }
+  const result = buildSchematic(loop, { locale: 'zh' })
+  const line = result.lines.find((item) => item.id === 'r1')
+  assert.equal(result.stations.length, 4, '环线不重复站点')
+  assert.equal(line.segmentPaths.length, 4, '多出尾站 → 首站的收尾段')
+  assert.deepEqual(line.segmentPaths.map((seg) => `${seg.from}>${seg.to}`), ['a>b', 'b>c', 'c>d', 'd>a'])
+  assert.equal(line.segmentPaths[3].status, 'building', '收尾段可单独设置运营状态')
+  assert.ok(line.segmentPaths[3].path.startsWith('M '), '收尾段有独立 path')
+  assert.equal(line.points.length, 5, '末尾多一个闭合点')
+  assert.deepEqual(line.points[line.points.length - 1], line.points[0], '路径首尾闭合')
+
+  // 非环线不闭合
+  const open = JSON.parse(JSON.stringify(loop))
+  open.lines[0].loop = false
+  const openLine = buildSchematic(open, { locale: 'zh' }).lines[0]
+  assert.equal(openLine.segmentPaths.length, 3)
+  assert.equal(openLine.points.length, 4)
 })

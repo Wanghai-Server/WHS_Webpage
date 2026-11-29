@@ -102,23 +102,85 @@ function round(value) {
 }
 
 /** 换乘站：两条反向弧形箭头（不画中心圆），箭头为沿切线方向的尖三角。 */
+const TRANSFER_RADIUS = 12
+// 箭头对齐参考图样式：细弧线 + 相对宽大的燕尾箭头（长宽接近 1:1）
+const TRANSFER_HEAD_MAX_LENGTH = 5.5
+const TRANSFER_HEAD_HALF_RATIO = 0.49 // 半宽 / 长度
+const TRANSFER_HEAD_NOTCH_RATIO = 0.82 // 箭尾凹口位置（浅凹）
+// 每等分里用作「箭头之间缝隙」的比例：0.16 即每段弧占 84%、缝占 16%
+const TRANSFER_GAP_RATIO = 0.16
+// 多条线路共用同一相邻站对时，各线区段在中段向两侧错开的间距（示意图单位）
+const PARALLEL_OFFSET_STEP = 3.6
+
+function polarPoint(angle, radius = TRANSFER_RADIUS) {
+  return [Math.cos(angle) * radius, Math.sin(angle) * radius]
+}
+
+function pointText([x, y]) {
+  return `${round(x)} ${round(y)}`
+}
+
+/** 沿圆弧从 start 顺时针画到 end（角度为弧度，SVG 的 y 轴向下）。 */
+function transferArcPath(start, end) {
+  const [x0, y0] = polarPoint(start)
+  const [x1, y1] = polarPoint(end)
+  const largeArc = end - start > Math.PI ? 1 : 0
+  return `M ${pointText([x0, y0])} A ${TRANSFER_RADIUS} ${TRANSFER_RADIUS} 0 ${largeArc} 1 ${pointText([x1, y1])}`
+}
+
+/**
+ * 弧末端的箭头：细长的燕尾式箭头（箭尾有一个内凹缺口），
+ * 尖端沿顺时针切线方向、略微越过弧终点；尺寸随弧长自适应缩小。
+ */
+function transferArrowHead(angle, arcLength) {
+  const length = Math.min(TRANSFER_HEAD_MAX_LENGTH, Math.max(2.8, arcLength * 0.26))
+  const half = length * TRANSFER_HEAD_HALF_RATIO
+  const notch = length * TRANSFER_HEAD_NOTCH_RATIO
+  const [ex, ey] = polarPoint(angle)
+  const tx = -Math.sin(angle)
+  const ty = Math.cos(angle)
+  const nx = Math.cos(angle)
+  const ny = Math.sin(angle)
+  // 尖端略微越过弧终点（不超过缝隙的 1/4），箭头指向更清楚
+  const overshoot = Math.min(0.6, arcLength * 0.03)
+  const tip = [ex + tx * overshoot, ey + ty * overshoot]
+  const barb1 = [ex - tx * length + nx * half, ey - ty * length + ny * half]
+  const barb2 = [ex - tx * length - nx * half, ey - ty * length - ny * half]
+  const dent = [ex - tx * notch, ey - ty * notch]
+  return [
+    `M ${pointText(tip)}`,
+    `L ${pointText(barb1)}`,
+    `L ${pointText(dent)}`,
+    `L ${pointText(barb2)}`,
+    'Z',
+  ].join(' ')
+}
+
+/**
+ * 换乘站箭头：按经过该站的线路数把整圆等分，每条线一支同色箭头。
+ * 每等分里两端留出缝隙（TRANSFER_GAP_RATIO），所以箭头之间互不相连：
+ * 2 条线 = 两段等长弧 + 两条缝，3 条及以上同理（360°/N 等分后再扣缝隙）。
+ */
 export function transferArcs(station, lines = []) {
-  const colors = (station.lines || [])
+  const lineIds = station.lines || []
+  const colors = lineIds
     .map((id) => lines.find((item) => item.id === id)?.color)
     .filter(Boolean)
-  // 半径 12：上弧 210°→330°，下弧 30°→150°；三角底边沿切线，尖端向外
-  return [
-    {
-      color: colors[0] || station.color || '#888888',
-      path: 'M -6 -4 Q 0 -10 6 -4',
-      head: 'M 12 -4 L 6 -7.5 L 6 -0.5 Z',
-    },
-    {
-      color: colors[1] || colors[0] || station.color || '#888888',
-      path: 'M 6 4 Q 0 10 -6 4',
-      head: 'M -12 4 L -6 7.5 L -6 0.5 Z',
-    },
-  ]
+  const count = Math.max(2, lineIds.length || colors.length)
+  const step = (Math.PI * 2) / count
+  const gap = step * TRANSFER_GAP_RATIO
+  const start = -Math.PI / 2 // 从 12 点方向开始顺时针等分
+  const fallback = station.color || '#888888'
+  return Array.from({ length: count }, (_, index) => {
+    const from = start + step * index + gap / 2
+    const to = start + step * (index + 1) - gap / 2
+    const color = colors.length ? colors[index % colors.length] : fallback
+    return {
+      color: color || fallback,
+      path: transferArcPath(from, to),
+      head: transferArrowHead(to, TRANSFER_RADIUS * (to - from)),
+    }
+  })
 }
 
 function pairKey(a, b) {
@@ -239,6 +301,17 @@ export function buildSchematic(data, options = {}) {
       previous = station
     }
 
+    // 环线：补一段收尾，从最后一个站接回第一个站，形成闭合路径（站 id 不重复）
+    const loop = line.loop === true && points.length > 1
+    if (loop) {
+      const firstPoint = points[0]
+      const lastPoint = points[points.length - 1]
+      if (!alignedSegment(lastPoint, firstPoint)) {
+        points.push(...snappedBridge(lastPoint, firstPoint))
+      }
+      points.push([...firstPoint])
+    }
+
     // 去掉连续重复点（换乘补角可能产生重合点）
     const clean = points.filter((point, index) => {
       if (!index) return true
@@ -251,7 +324,12 @@ export function buildSchematic(data, options = {}) {
     // 分段运营：按相邻站对拆 path，未设置的区段沿用整线 status
     const segmentPaths = []
     const overrides = new Map((line.segments || []).map((seg) => [pairKey(seg.from, seg.to), seg.status]))
-    const pointIndex = new Map(clean.map((point, index) => [keyOf(point), index]))
+    const pointIndex = new Map()
+    clean.forEach((point, index) => {
+      // 环线末尾是起点的重复坐标，索引仍保留第一次出现的起点
+      if (loop && index === clean.length - 1) return
+      pointIndex.set(keyOf(point), index)
+    })
     for (let pos = 0; pos + 1 < line.stations.length; pos += 1) {
       const from = line.stations[pos]
       const to = line.stations[pos + 1]
@@ -270,7 +348,61 @@ export function buildSchematic(data, options = {}) {
         path: roundedPath(slice, new Set([0, slice.length - 1])),
       })
     }
+    if (loop) {
+      // 收尾段：尾站 → 起点站（含桥接拐点，path 一直画到闭合点）
+      const from = entries[entries.length - 1].stationId
+      const to = entries[0].stationId
+      const a = placed.get(from)
+      const b = placed.get(to)
+      const start = a ? pointIndex.get(keyOf(a)) : null
+      if (a && b && start != null) {
+        const slice = clean.slice(start)
+        segmentPaths.push({
+          from,
+          to,
+          status: overrides.get(pairKey(from, to)) || line.status,
+          path: roundedPath(slice, new Set([0, slice.length - 1])),
+        })
+      }
+    }
     lines.push({ ...line, path, points: clean, segmentPaths })
+  }
+
+  // 共线区段避让：同一对相邻站被多条线路共用时，各线区段在中段向两侧微微弯开，
+  // 避免两条线完全重合、画面上看起来只剩一条；两端仍交汇于同一个换乘站。
+  const sharedPairs = new Map()
+  for (const line of lines) {
+    for (const seg of line.segmentPaths) {
+      const key = pairKey(seg.from, seg.to)
+      if (!sharedPairs.has(key)) sharedPairs.set(key, [])
+      sharedPairs.get(key).push(seg)
+    }
+  }
+  for (const [key, segs] of sharedPairs) {
+    if (segs.length < 2) continue
+    const [leftId, rightId] = key.split('|')
+    const a = placed.get(leftId)
+    const b = placed.get(rightId)
+    if (!a || !b) continue
+    const dx = b[0] - a[0]
+    const dy = b[1] - a[1]
+    const distance = Math.hypot(dx, dy)
+    if (distance < 1) continue
+    const nx = -dy / distance
+    const ny = dx / distance
+    const midX = (a[0] + b[0]) / 2
+    const midY = (a[1] + b[1]) / 2
+    segs.forEach((seg, index) => {
+      const offset = (index - (segs.length - 1) / 2) * PARALLEL_OFFSET_STEP
+      // 已经带拐点（换乘桥接）的复杂区段保持原样，避免破坏原有形状
+      if (!offset || seg.path.includes('Q')) return
+      const from = placed.get(seg.from)
+      const to = placed.get(seg.to)
+      if (!from || !to) return
+      const controlX = midX + nx * offset * 2
+      const controlY = midY + ny * offset * 2
+      seg.path = `M ${round(from[0])} ${round(from[1])} Q ${round(controlX)} ${round(controlY)} ${round(to[0])} ${round(to[1])}`
+    })
   }
 
   const used = sourceStations.filter((station) => placed.has(station.id) && stationLines.get(station.id)?.length)

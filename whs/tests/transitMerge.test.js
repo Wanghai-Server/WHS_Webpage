@@ -69,3 +69,16 @@ test('删除与修改冲突：保留线上删除结果并报冲突', () => {
   assert.ok(conflicts.some((item) => item.path.startsWith('stations[b]')))
   assert.equal(data.stations.find((item) => item.id === 'b'), undefined)
 })
+
+test('环线 loop 字段与其它字段独立合并', () => {
+  const base = baseDoc()
+  const current = clone(base)
+  current.lines[0].loop = true
+  const incoming = clone(base)
+  incoming.lines[0].name = { zh: '环线', en: 'Loop' }
+
+  const { data, conflicts } = mergeThreeWay(base, current, incoming)
+  assert.equal(conflicts.length, 0)
+  assert.equal(data.lines[0].loop, true)
+  assert.equal(data.lines[0].name.zh, '环线')
+})
