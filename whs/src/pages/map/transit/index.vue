@@ -29,6 +29,7 @@ const hiddenLines = ref([])
 const keyword = ref('')
 const selectedId = ref('')
 const selectedLineId = ref('')
+const diagramRef = ref(null)
 
 const data = computed(() => payload.value?.data || null)
 const schematic = computed(() => (data.value ? buildSchematic(data.value, { locale: locale.value }) : null))
@@ -96,12 +97,16 @@ function toggleLine(id) {
 function selectStation(station) {
   selectedId.value = station.id
   selectedLineId.value = ''
+  // 站名不是从图上直接点的（线路卡片列表）：把视野放大到目标站
+  diagramRef.value?.focusStation(station.id)
 }
 
 function pickMatch(station) {
   selectedId.value = station.id
   selectedLineId.value = ''
   keyword.value = ''
+  // 搜索结果选中：把视野放大到目标站
+  diagramRef.value?.focusStation(station.id)
 }
 
 function viewIn3d() {
@@ -192,6 +197,7 @@ onMounted(load)
 
       <div class="transit-canvas">
         <TransitDiagram
+          ref="diagramRef"
           :schematic="schematic"
           :selected-id="diagramSelectedId"
           :hidden-lines="hiddenLines"
