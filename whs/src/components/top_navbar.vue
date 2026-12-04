@@ -9,6 +9,7 @@ import MessageDetail from './message_detail.vue'
 import UserDropdown from './user_dropdown.vue'
 import GlobalSearch from './global_search.vue'
 import { useAuth } from '../composables/useAuth'
+import { loginLocation } from '../composables/loginRedirect'
 
 const props = defineProps({
   navRoutes: { type: Object, default: null },
@@ -30,7 +31,7 @@ function goSearch() {
 // 登录态与头像
 const isLoggedIn = computed(() => !!authState.token)
 const avatarSrc = computed(() => (authState.user && authState.user.avatar ? `/api/user/${authState.user.uid}/avatar` : ''))
-const userLink = computed(() => (authState.user ? `/user/${authState.user.uid}` : '/login'))
+const userLink = computed(() => (authState.user ? `/user/${authState.user.uid}` : loginLocation(route)))
 
 // 导航链接：默认 /forum + /wiki + /about，可被 navRoutes 覆盖。
 // navRoutes 值支持两种：字符串（路由，标签用 i18n key）或 {label, route, action?} 对象

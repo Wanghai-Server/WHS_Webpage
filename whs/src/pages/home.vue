@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 
 import Top_navbar from '../components/top_navbar.vue'
@@ -8,9 +8,11 @@ import Page_footer from '../components/page_footer.vue'
 import RegisterForm from '../components/register.vue'
 
 import { useAuth } from '../composables/useAuth'
+import { loginLocation } from '../composables/loginRedirect'
 
 const { t } = useI18n()
 const router = useRouter()
+const route = useRoute()
 
 const bgImage = ref('')      // 懒加载：初始为空，图片加载完成后再填充
 const bgLoaded = ref(false)  // 背景是否加载完成（用于淡入）
@@ -39,7 +41,7 @@ function onSignup() {
 // 注册悬浮框内点击"已有账号？去登录"：关闭悬浮窗并跳转到登录页
 function goLogin() {
   showRegister.value = false
-  router.push('/login')
+  router.push(loginLocation(route))
 }
 
 function handleKeydown(event) {

@@ -1,12 +1,14 @@
 <script setup>
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import Top_navbar from '../components/top_navbar.vue'
 import Page_footer from '../components/page_footer.vue'
 import { useAuth } from '../composables/useAuth'
 import { useTips } from '../composables/useTips'
+import { loginLocation } from '../composables/loginRedirect'
 
 const router = useRouter()
+const route = useRoute()
 const { t } = useI18n()
 const { state: authState } = useAuth()
 const { showTip } = useTips()
@@ -14,7 +16,7 @@ const { showTip } = useTips()
 function startExam() {
   if (!authState.token) {
     showTip('warning', t('user.notLoggedIn'))
-    router.push('/login')
+    router.push(loginLocation(route))
     return
   }
   router.push('/joinus/exam')

@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRouter, useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Eye, EyeOff } from 'lucide-vue-next'
 import ForgotPassword from './forgot_password.vue'
@@ -10,11 +10,13 @@ import { sha256 } from '../composables/sha256'
 import { useHcaptchaSiteKey } from '../composables/useHcaptchaSiteKey'
 import { useTips } from '../composables/useTips'
 import { EMAIL_RE, useEmailCode } from '../composables/useEmailCode'
+import { safeRedirect } from '../composables/loginRedirect'
 
 const emit = defineEmits(['switch-register'])
 
 const { t, locale } = useI18n()
 const router = useRouter()
+const route = useRoute()
 const { setAuth, fetchMe } = useAuth()
 const { showTip } = useTips()
 
@@ -93,7 +95,9 @@ async function submit() {
       fetchMe() // 登录成功：刷新公共用户数据（操作变更后统一重新拉取）
       // 权限 < 2（guest/user，尚未通过入服考试）：跳转"加入我们"（考试入口）
       const permission = data.user?.permission ?? 0
-      router.push(permission >= 2 ? `/user/${data.user.uid}` : '/joinus')
+      const fallback = permission >= 2 ? `/user/${data.user.uid}` : '/joinus'
+      // 从哪里被要求登录，就回哪里；直接访问 /login 时仍回个人主页
+      router.push(permission >= 2 ? safeRedirect(route.query.redirect, fallback) : fallback)
       return
     }
 

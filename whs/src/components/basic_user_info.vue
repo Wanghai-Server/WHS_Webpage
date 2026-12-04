@@ -1,11 +1,12 @@
 <script setup>
 import { ref, computed, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Heart, Pencil, UserRound } from 'lucide-vue-next'
 import { useAuth } from '../composables/useAuth'
 import { useTips } from '../composables/useTips'
 import { copyText } from '../composables/clipboard'
+import { loginLocation } from '../composables/loginRedirect'
 
 const props = defineProps({
   user: { type: Object, required: true },
@@ -14,6 +15,7 @@ const emit = defineEmits(['edit-profile', 'follow-changed', 'open-follow-list'])
 
 const { t, locale } = useI18n()
 const router = useRouter()
+const route = useRoute()
 const { state: authState } = useAuth()
 const { showTip } = useTips()
 
@@ -64,7 +66,7 @@ async function onToggleFollow() {
   // 未登录或权限为 0（guest）时不允许关注：提示并跳转登录
   if (!authState.token || (authState.user?.permission ?? 1) < 1) {
     showTip('warning', t('user.followRequiresLogin'))
-    router.push('/login')
+    router.push(loginLocation(route))
     return
   }
   if (followLoading.value) return

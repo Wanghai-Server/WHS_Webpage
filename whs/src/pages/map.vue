@@ -7,6 +7,7 @@ import Top_navbar from '../components/top_navbar.vue'
 import Page_footer from '../components/page_footer.vue'
 import StatusDropdown from '../components/status_dropdown.vue'
 import { useAuth } from '../composables/useAuth'
+import { loginLocation } from '../composables/loginRedirect'
 
 const { t } = useI18n()
 const { state: authState } = useAuth()
@@ -322,7 +323,7 @@ onBeforeUnmount(() => {
       <span class="gate-icon" aria-hidden="true"><MapIcon :size="28" /></span>
       <h2 class="gate-title">{{ gate.title }}</h2>
       <p v-if="gate.hint" class="gate-hint">{{ gate.hint }}</p>
-      <router-link v-if="gate.action === 'login'" class="gate-link" to="/login">{{ t('map.goLogin') }}</router-link>
+      <router-link v-if="gate.action === 'login'" class="gate-link" :to="loginLocation(route)">{{ t('map.goLogin') }}</router-link>
       <router-link v-else-if="gate.action === 'joinus'" class="gate-link" to="/joinus">{{ t('map.goExam') }}</router-link>
     </div>
 

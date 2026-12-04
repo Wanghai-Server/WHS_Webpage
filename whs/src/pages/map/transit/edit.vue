@@ -759,7 +759,7 @@ onBeforeUnmount(() => {
 
     <div v-else-if="gate" class="edit-gate">
       <h2>{{ t('transit.edit.needPermission') }}</h2>
-      <RouterLink v-if="gate === 'login'" to="/login" class="btn-primary">{{ t('transit.edit.goLogin') }}</RouterLink>
+      <RouterLink v-if="gate === 'login'" :to="{ path: '/login', query: { redirect: '/map/transit/edit' } }" class="btn-primary">{{ t('transit.edit.goLogin') }}</RouterLink>
       <RouterLink v-else to="/joinus" class="btn-primary">{{ t('transit.edit.goExam') }}</RouterLink>
     </div>
 
