@@ -9,7 +9,7 @@
  * - 缩放按钮带缓动动画，滚轮/拖拽即时；
  * - 只在示意图 bounds 变化时重新适配视野，编辑名称/颜色不会重置缩放。
  */
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Crosshair, Download, Minus, Plus } from 'lucide-vue-next'
 import { transferArcs } from '../composables/transitLayout'
@@ -295,19 +295,36 @@ function textEm(text) {
   return width
 }
 
-function saveBlob(blob, filename) {
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = filename
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
-  setTimeout(() => URL.revokeObjectURL(url), 2000)
+/** 等下一次绘制完成：确保 loading 态（spinner + 禁用）先渲染出来，再做耗时导出。 */
+async function settlePaint() {
+  await nextTick()
+  await new Promise((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+  })
 }
 
 /**
- * 导出 PNG 海报：右上角标题「望海轨交路线图」大字，左上角线路图例，
+ * 触发浏览器下载并返回 Promise：点击后等一小段时间再恢复按钮，
+ * 让 spinner 一直显示到浏览器弹出下载 / 开始下载为止。
+ */
+function saveBlob(blob, filename) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => {
+      URL.revokeObjectURL(url)
+      resolve()
+    }, 600)
+  })
+}
+
+/**
+ * 导出 PNG 海报：左上角标题「望海轨交路线图」大字与下方线路图例，
  * 底部备注与版本信息。按 schematic 数据重建 SVG（不依赖页面样式）后栅格化。
  */
 async function exportPng() {
@@ -316,6 +333,8 @@ async function exportPng() {
   const bounds = schematic?.bounds
   if (!bounds) return
   exporting.value = true
+  // 先让按钮的 spinner/禁用态渲染出来，避免同步计算把界面卡住
+  await settlePaint()
   try {
     const host = containerEl.value
     const hostStyles = host ? getComputedStyle(host) : null
@@ -441,7 +460,7 @@ async function exportPng() {
     URL.revokeObjectURL(svgUrl)
     const png = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))
     if (!png) throw new Error('png encode failed')
-    saveBlob(png, `${title}.png`)
+    await saveBlob(png, `${title}.png`)
   } catch (error) {
     console.error('export transit map png failed', error)
   } finally {
@@ -521,8 +540,13 @@ onBeforeUnmount(() => {
         :aria-label="t('transit.exportPng')"
         :title="t('transit.exportPngHint')"
         :disabled="exporting"
+        :aria-busy="exporting"
+        :class="{ 'is-exporting': exporting }"
         @click="exportPng"
-      ><Download :size="16" /></button>
+      >
+        <span v-if="exporting" class="spinner" aria-hidden="true"></span>
+        <Download v-else :size="16" />
+      </button>
     </div>
 
     <svg
@@ -805,6 +829,12 @@ onBeforeUnmount(() => {
 
 .transit-zoom button:disabled:hover {
   background: rgba(var(--card-color-rgb, 255, 255, 255), 0.75);
+}
+
+/* 导出中：spinner 需要清晰可见，同时表示正在处理 */
+.transit-zoom button.is-exporting {
+  cursor: progress;
+  opacity: 0.85;
 }
 
 .transit-zoom button:active {
