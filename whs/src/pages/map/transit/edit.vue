@@ -896,10 +896,9 @@ onBeforeUnmount(() => {
               <Status_dropdown v-model="selectedLine.status" :options="statusOptions" variant="select" />
             </label>
           </div>
-          <label class="field loop-field">
+          <label class="field loop-field" :title="t('transit.edit.loopHint')">
             <input v-model="selectedLine.loop" type="checkbox" />
             <span>{{ t('transit.edit.loop') }}</span>
-            <span class="loop-hint">{{ t('transit.edit.loopHint') }}</span>
           </label>
           <div v-if="lineSegmentPairs.length" class="field segments-field">
             <button type="button" class="segment-toggle" :aria-expanded="segmentsExpanded" @click="segmentsExpanded = !segmentsExpanded">
@@ -1588,11 +1587,10 @@ onBeforeUnmount(() => {
   flex: 1;
 }
 
-/* 环线开关：复选框 + 标题 + 说明同一行 */
+/* 环线开关：复选框 + 标题同一行，详细说明用悬浮提示展示 */
 .loop-field {
   flex-direction: row;
   align-items: center;
-  flex-wrap: wrap;
   gap: 8px;
   cursor: pointer;
 }
@@ -1603,12 +1601,6 @@ onBeforeUnmount(() => {
   margin: 0;
   cursor: pointer;
   accent-color: var(--notice-color);
-}
-
-.loop-hint {
-  font-size: 11px;
-  color: var(--links-color);
-  opacity: 0.8;
 }
 
 .input {

@@ -5,7 +5,8 @@
  * - 相邻两站的真实坐标差只用来决定**方向**，量化到 15° 网格（0 / 15 / 30 / 45 / 60 / 75 / 90 …）；
  * - 站间距固定，所以图上的距离 ≠ 实际距离，示意图只表达拓扑与换乘关系；
  * - 转角用二次贝塞尔削圆：非站点拐点半径 28，站点处用小半径（10），保证站点圆点仍压在线上；
- * - 换乘处需要跳到别的线路已占用的坐标时，枚举方向找一个「两段都落网格」的拐点。
+ * - 接到别的线路已放置的换乘站时直接连直线：不再为了凑 15° 网格额外插拐点（否则
+ *   明明可以直达的区段会被画成「拐个弯」的折线）。
  */
 
 const STEP = 76
@@ -31,35 +32,6 @@ function snapVector(dx, dy) {
 
 function distance(a, b) {
   return Math.hypot(b[0] - a[0], b[1] - a[1])
-}
-
-/** 两段走线：从 a 到 b，找一个方向都为 15° 网格的拐点；找不到返回 []。 */
-function snappedBridge(a, b) {
-  if (!a || !b) return []
-  let best = null
-  for (const [ux, uy] of DIRS) {
-    const t = (b[0] - a[0]) * ux + (b[1] - a[1]) * uy
-    if (t <= 0) continue
-    const corner = [a[0] + ux * t, a[1] + uy * t]
-    const rest = distance(corner, b)
-    if (rest < 1) continue
-    const [vx, vy] = snapVector(b[0] - corner[0], b[1] - corner[1])
-    const aligned = Math.abs((b[0] - corner[0]) * vy - (b[1] - corner[1]) * vx) < 2
-    if (!aligned) continue
-    const total = t + rest
-    if (!best || total < best.total) best = { corner, total }
-  }
-  return best ? [best.corner] : []
-}
-
-/** a → b 是否已经落在 15° 网格方向上：是就不需要再补拐点（否则会给相邻站补出小折角）。 */
-function alignedSegment(a, b) {
-  if (!a || !b) return true
-  const dx = b[0] - a[0]
-  const dy = b[1] - a[1]
-  if (Math.hypot(dx, dy) < 0.01) return true
-  const [ux, uy] = snapVector(dx, dy)
-  return Math.abs(dx * uy - dy * ux) < 2
 }
 
 /** 把折线点转成带圆角的 SVG path。`stationIndexes` 里的拐点用更小的半径。 */
@@ -291,9 +263,6 @@ export function buildSchematic(data, options = {}) {
         }
         placed.set(stationId, point)
         occupied.set(keyOf(point), stationId)
-      } else if (points.length && !alignedSegment(points[points.length - 1], point)) {
-        // 只有直接连线不在 15° 网格上时才补拐点；相邻 / 共线的换乘站不再补出小折角
-        points.push(...snappedBridge(points[points.length - 1], point))
       }
 
       points.push([...point])
@@ -304,12 +273,7 @@ export function buildSchematic(data, options = {}) {
     // 环线：补一段收尾，从最后一个站接回第一个站，形成闭合路径（站 id 不重复）
     const loop = line.loop === true && points.length > 1
     if (loop) {
-      const firstPoint = points[0]
-      const lastPoint = points[points.length - 1]
-      if (!alignedSegment(lastPoint, firstPoint)) {
-        points.push(...snappedBridge(lastPoint, firstPoint))
-      }
-      points.push([...firstPoint])
+      points.push([...points[0]])
     }
 
     // 去掉连续重复点（换乘补角可能产生重合点）

@@ -64,6 +64,9 @@
         "close": "关闭",
         "viewIn3d": "在 3D 地图中查看",
         "needMember": "3D 地图需要正式成员，去参加入服问卷",
+        "exportPng": "下载 PNG",
+        "exportPngHint": "下载路线图 PNG（含标题与线路图例）",
+        "exportTitle": "望海轨交路线图",
         "backToMap": "返回在线地图",
         "edit": {
         "back": "返回路线图",

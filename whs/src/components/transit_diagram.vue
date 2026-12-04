@@ -10,7 +10,8 @@
  * - 只在示意图 bounds 变化时重新适配视野，编辑名称/颜色不会重置缩放。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { Crosshair, Minus, Plus } from 'lucide-vue-next'
+import { useI18n } from 'vue-i18n'
+import { Crosshair, Download, Minus, Plus } from 'lucide-vue-next'
 import { transferArcs } from '../composables/transitLayout'
 
 const props = defineProps({
@@ -20,13 +21,21 @@ const props = defineProps({
   interactive: { type: Boolean, default: true },
   editableLabels: { type: Boolean, default: false },
   locale: { type: String, default: 'zh' },
+  // 是否显示「下载 PNG」按钮（只读渲染器开启，编辑器预览不显示）
+  exportable: { type: Boolean, default: false },
+  // 导出 PNG 时写在角落的版本信息，如 { version, updatedAt }
+  exportMeta: { type: Object, default: null },
 })
 const emit = defineEmits(['select', 'label-move', 'label-reset'])
+
+const { t } = useI18n()
+const FONT_STACK = "system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif"
 
 const svgEl = ref(null)
 const containerEl = ref(null)
 const hovered = ref(null)
 const tooltip = ref(null)
+const exporting = ref(false)
 const viewBox = ref({ x: 0, y: 0, w: 800, h: 500 })
 // 搜索/列表定位到站点时，放大到约 2px/示意图单位（站名字号约 26px），兼顾可读与上下文
 const FOCUS_SCALE = 2
@@ -262,6 +271,184 @@ function focusStation(id) {
 
 defineExpose({ focusStation })
 
+/** 重置视野：选中了站点就聚焦该站点，否则回到整图。 */
+function fitOrFocus() {
+  const target = stations.value.find((item) => item.id === props.selectedId)
+  if (target) focusStation(target.id)
+  else fit(true)
+}
+
+function xmlEscape(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+/** 估算文字宽度（单位 em）：中日韩字符按 1em，其余按 0.55em。 */
+function textEm(text) {
+  let width = 0
+  for (const char of String(text || '')) {
+    width += /[\u2e80-\u9fff\uff00-\uffef]/.test(char) ? 1 : 0.55
+  }
+  return width
+}
+
+function saveBlob(blob, filename) {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 2000)
+}
+
+/**
+ * 导出 PNG 海报：右上角标题「望海轨交路线图」大字，左上角线路图例，
+ * 底部备注与版本信息。按 schematic 数据重建 SVG（不依赖页面样式）后栅格化。
+ */
+async function exportPng() {
+  if (!props.exportable || exporting.value) return
+  const schematic = props.schematic
+  const bounds = schematic?.bounds
+  if (!bounds) return
+  exporting.value = true
+  try {
+    const host = containerEl.value
+    const hostStyles = host ? getComputedStyle(host) : null
+    const bg = hostStyles && hostStyles.backgroundColor !== 'rgba(0, 0, 0, 0)'
+      ? hostStyles.backgroundColor
+      : '#ffffff'
+    const foreground = hostStyles?.color || '#1f2937'
+    const num = (value) => Math.round(value * 1000) / 1000
+
+    const visibleLines = lines.value
+    const diagramW = Math.max(1, bounds.width)
+    const diagramH = Math.max(1, bounds.height)
+    const scale = Math.min(2400 / diagramW, 1800 / diagramH)
+    const pixelW = Math.round(diagramW * scale)
+    const pixelH = Math.round(diagramH * scale)
+    const margin = Math.round(Math.min(64, Math.max(30, pixelW * 0.024)))
+    const title = t('transit.exportTitle')
+    const titleSize = Math.round(Math.min(64, Math.max(26, pixelW * 0.028)))
+    const legendSize = Math.max(12, Math.round(titleSize * 0.4))
+    const rowH = Math.round(legendSize * 1.8)
+    const chipW = Math.round(legendSize * 2.6)
+    const chipH = Math.max(3, Math.round(legendSize * 0.34))
+    const itemGap = Math.round(legendSize * 1.8)
+
+    // 标题与图例都靠左：标题在左上角，图例排在标题下方，按可用宽度换行
+    const legendAreaW = Math.max(legendSize * 8, pixelW - margin * 2)
+    const legendRows = []
+    let row = []
+    let used = 0
+    for (const line of visibleLines) {
+      const name = lineLabel(line)
+      const itemW = chipW + Math.round(legendSize * 0.5) + Math.round(textEm(name) * legendSize)
+      if (row.length && used + itemW > legendAreaW) {
+        legendRows.push(row)
+        row = []
+        used = 0
+      }
+      row.push({ line, name, width: itemW })
+      used += itemW + itemGap
+    }
+    if (row.length) legendRows.push(row)
+
+    const legendHeight = legendRows.length * rowH
+    const titleGap = Math.round(legendSize * 0.9)
+    const legendTop = margin + titleSize + titleGap
+    const headerHeight = titleSize + titleGap + legendHeight + Math.round(legendSize * 0.6)
+    const note = (props.locale === 'en' ? schematic.note?.en : schematic.note?.zh)
+      || schematic.note?.zh || t('transit.schematic')
+    const meta = props.exportMeta?.version
+      ? `v${props.exportMeta.version}${props.exportMeta.updatedAt ? ` · ${String(props.exportMeta.updatedAt).slice(0, 10)}` : ''}`
+      : ''
+    const footerSize = Math.max(11, Math.round(legendSize * 0.85))
+    const footerHeight = Math.round(footerSize * 2.2)
+    const diagramX = margin
+    const diagramY = margin + headerHeight
+    const width = pixelW + margin * 2
+    const height = diagramY + pixelH + footerHeight + margin
+    const transform = `translate(${num(diagramX - bounds.x * scale)} ${num(diagramY - bounds.y * scale)}) scale(${num(scale)})`
+
+    const parts = []
+    parts.push(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`)
+    parts.push(`<rect x="0" y="0" width="${width}" height="${height}" fill="${bg}"/>`)
+    parts.push(`<text x="${margin}" y="${margin + titleSize}" text-anchor="start" font-family="${FONT_STACK}" font-size="${titleSize}" font-weight="700" fill="${foreground}">${xmlEscape(title)}</text>`)
+    legendRows.forEach((items, rowIndex) => {
+      let x = margin
+      const baseline = legendTop + legendSize + rowIndex * rowH
+      for (const item of items) {
+        const y = baseline - chipH / 2 - legendSize * 0.08
+        if (item.line.status === 'open') {
+          parts.push(`<rect x="${x}" y="${num(y)}" width="${chipW}" height="${chipH}" rx="${chipH / 2}" fill="${item.line.color}"/>`)
+        } else {
+          parts.push(`<rect x="${x}" y="${num(y)}" width="${chipW}" height="${chipH}" rx="${chipH / 2}" fill="none" stroke="${item.line.color}" stroke-width="${num(Math.max(1.5, chipH * 0.45))}" stroke-dasharray="${item.line.status === 'building' ? '5 4' : '2 3'}"/>`)
+        }
+        parts.push(`<text x="${x + chipW + Math.round(legendSize * 0.5)}" y="${baseline}" font-family="${FONT_STACK}" font-size="${legendSize}" fill="${foreground}">${xmlEscape(item.name)}</text>`)
+        x += item.width + itemGap
+      }
+    })
+    parts.push(`<g transform="${transform}">`)
+    for (const line of visibleLines) {
+      for (const segment of line.segmentPaths || []) {
+        const dash = dashFor(segment)
+        parts.push(`<path d="${xmlEscape(segment.path)}" fill="none" stroke="${line.color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"${dash ? ` stroke-dasharray="${dash}"` : ''}/>`)
+      }
+    }
+    for (const station of schematic.stations || []) {
+      const visible = station.lines.some((id) => !props.hiddenLines.includes(id))
+      if (!visible) continue
+      if (station.transfer) {
+        parts.push(`<g transform="translate(${num(station.sx)} ${num(station.sy)})">`)
+        for (const arc of transferArcs(station, schematic.lines)) {
+          parts.push(`<path d="${xmlEscape(arc.path)}" fill="none" stroke="${arc.color}" stroke-width="0.9" stroke-linecap="round"/>`)
+          parts.push(`<path d="${xmlEscape(arc.head)}" fill="${arc.color}" stroke="none"/>`)
+        }
+        parts.push('</g>')
+      } else {
+        parts.push(`<circle cx="${num(station.sx)}" cy="${num(station.sy)}" r="5.5" fill="${bg}" stroke="${stationColor(station)}" stroke-width="1.25"/>`)
+      }
+      if (station.label) {
+        parts.push(`<text x="${num(station.label.x)}" y="${num(station.label.y)}" text-anchor="${station.label.anchor}" font-family="${FONT_STACK}" font-size="13" font-weight="500" fill="${foreground}" stroke="${bg}" stroke-width="2" paint-order="stroke" stroke-linejoin="round">${xmlEscape(station.label.text)}</text>`)
+      }
+    }
+    parts.push('</g>')
+    const footerBaseline = diagramY + pixelH + Math.round(footerHeight * 0.62)
+    parts.push(`<text x="${margin}" y="${footerBaseline}" font-family="${FONT_STACK}" font-size="${footerSize}" fill="${foreground}" opacity="0.72">${xmlEscape(note)}</text>`)
+    if (meta) {
+      parts.push(`<text x="${width - margin}" y="${footerBaseline}" text-anchor="end" font-family="${FONT_STACK}" font-size="${footerSize}" fill="${foreground}" opacity="0.72">${xmlEscape(meta)}</text>`)
+    }
+    parts.push('</svg>')
+
+    const svgUrl = URL.createObjectURL(new Blob([parts.join('')], { type: 'image/svg+xml;charset=utf-8' }))
+    const image = await new Promise((resolve, reject) => {
+      const img = new Image()
+      img.onload = () => resolve(img)
+      img.onerror = () => reject(new Error('svg image load failed'))
+      img.src = svgUrl
+    })
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const context = canvas.getContext('2d')
+    if (!context) throw new Error('canvas context unavailable')
+    context.drawImage(image, 0, 0)
+    URL.revokeObjectURL(svgUrl)
+    const png = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))
+    if (!png) throw new Error('png encode failed')
+    saveBlob(png, `${title}.png`)
+  } catch (error) {
+    console.error('export transit map png failed', error)
+  } finally {
+    exporting.value = false
+  }
+}
+
 function onWheel(event) {
   if (!props.interactive) return
   event.preventDefault()
@@ -327,7 +514,15 @@ onBeforeUnmount(() => {
     <div class="transit-zoom" role="group" aria-label="zoom">
       <button type="button" :aria-label="'zoom in'" @click="zoom(0.8, undefined, undefined, true)"><Plus :size="16" /></button>
       <button type="button" :aria-label="'zoom out'" @click="zoom(1.25, undefined, undefined, true)"><Minus :size="16" /></button>
-      <button type="button" :aria-label="'reset'" @click="fit(true)"><Crosshair :size="16" /></button>
+      <button type="button" :aria-label="'focus'" @click="fitOrFocus"><Crosshair :size="16" /></button>
+      <button
+        v-if="exportable"
+        type="button"
+        :aria-label="t('transit.exportPng')"
+        :title="t('transit.exportPngHint')"
+        :disabled="exporting"
+        @click="exportPng"
+      ><Download :size="16" /></button>
     </div>
 
     <svg
@@ -601,6 +796,15 @@ onBeforeUnmount(() => {
 
 .transit-zoom button:hover {
   background: var(--float-bg);
+}
+
+.transit-zoom button:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.transit-zoom button:disabled:hover {
+  background: rgba(var(--card-color-rgb, 255, 255, 255), 0.75);
 }
 
 .transit-zoom button:active {

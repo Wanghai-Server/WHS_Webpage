@@ -222,6 +222,29 @@ test('换乘站与前一站相邻共线时不再补桥接拐点', () => {
   assert.equal(x.sy + 76, hub.sy)
 })
 
+test('接到别的线路已放置的换乘站时直接连直线，不强行补网格拐点', () => {
+  const crossed = {
+    lines: [
+      { id: 'l0', name: { zh: '0' }, color: '#111111', status: 'open', stations: ['a', 'z'] },
+      { id: 'l2', name: { zh: '2' }, color: '#333333', status: 'open', stations: ['c', 'hub'] },
+      { id: 'l1', name: { zh: '1' }, color: '#222222', status: 'open', stations: ['a', 'p', 'hub'] },
+    ],
+    stations: [
+      { id: 'a', name: { zh: 'A' }, pos: [0, 0] },
+      { id: 'z', name: { zh: 'Z' }, pos: [100, 0] },
+      { id: 'c', name: { zh: 'C' }, pos: [-1000, 0] },
+      { id: 'hub', name: { zh: 'H' }, pos: [0, 0] },
+      { id: 'p', name: { zh: 'P' }, pos: [0, 1000] },
+    ],
+  }
+  const result = buildSchematic(crossed, { locale: 'zh' })
+  const line = result.lines.find((item) => item.id === 'l1')
+  assert.equal(line.points.length, 3, 'a / p / hub 之间不应插入额外拐点')
+  const seg = line.segmentPaths.find((item) => item.from === 'p' && item.to === 'hub')
+  assert.ok(seg, 'p → hub 区段存在')
+  assert.ok(!seg.path.includes('Q'), 'p → hub 应是一条直线')
+})
+
 test('多条线路共用同一相邻站对时，区段弯开避免完全重合', () => {
   const shared = {
     lines: [
