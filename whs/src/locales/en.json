@@ -64,6 +64,9 @@
         "close": "Close",
         "viewIn3d": "View on the 3D map",
         "needMember": "The 3D map needs membership — take the entry quiz",
+        "exportPng": "Download PNG",
+        "exportPngHint": "Download the route map as a PNG poster (with title and line legend)",
+        "exportTitle": "Wanghai Transit Map",
         "backToMap": "Back to live map",
         "edit": {
         "back": "Back to route map",

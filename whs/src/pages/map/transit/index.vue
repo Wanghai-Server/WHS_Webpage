@@ -202,43 +202,49 @@ onMounted(load)
           :selected-id="diagramSelectedId"
           :hidden-lines="hiddenLines"
           :locale="locale"
+          exportable
+          :export-meta="{ version: payload?.version, updatedAt: payload?.updated_at }"
           @select="onSelect"
         />
 
         <aside v-if="selected" class="transit-card">
           <button type="button" class="card-close" :aria-label="t('transit.close')" @click="clearSelection">×</button>
-          <h2>{{ stationName(selected, locale) }}</h2>
-          <p class="card-coord">
-            <MapPin :size="13" aria-hidden="true" />
-            X {{ selected.pos[0] }} / Z {{ selected.pos[1] }}
-          </p>
-          <ul class="card-lines">
-            <li v-for="id in selected.lines" :key="id">
-              <span class="card-dot" :style="{ background: lines.find((item) => item.id === id)?.color }" aria-hidden="true"></span>
-              {{ lineName(lines.find((item) => item.id === id) || {}, locale) }}
-            </li>
-          </ul>
-          <MarkdownView v-if="selected.note" :content="selected.note" class="card-note" />
+          <div class="card-body">
+            <h2>{{ stationName(selected, locale) }}</h2>
+            <p class="card-coord">
+              <MapPin :size="13" aria-hidden="true" />
+              X {{ selected.pos[0] }} / Z {{ selected.pos[1] }}
+            </p>
+            <ul class="card-lines">
+              <li v-for="id in selected.lines" :key="id">
+                <span class="card-dot" :style="{ background: lines.find((item) => item.id === id)?.color }" aria-hidden="true"></span>
+                {{ lineName(lines.find((item) => item.id === id) || {}, locale) }}
+              </li>
+            </ul>
+            <MarkdownView v-if="selected.note" :content="selected.note" class="card-note" />
 
-          <button v-if="canView3d" type="button" class="card-action" @click="viewIn3d">
-            {{ t('transit.viewIn3d') }}
-          </button>
-          <RouterLink v-else to="/joinus" class="card-hint">{{ t('transit.needMember') }}</RouterLink>
+            <button v-if="canView3d" type="button" class="card-action" @click="viewIn3d">
+              {{ t('transit.viewIn3d') }}
+            </button>
+            <RouterLink v-else to="/joinus" class="card-hint">{{ t('transit.needMember') }}</RouterLink>
+          </div>
         </aside>
 
         <aside v-else-if="selectedLineInfo" class="transit-card">
           <button type="button" class="card-close" :aria-label="t('transit.close')" @click="clearSelection">×</button>
-          <h2>{{ lineName(selectedLineInfo, locale) }}</h2>
-          <p class="card-coord">
-            <span class="card-line-swatch" :style="{ background: selectedLineInfo.color }" aria-hidden="true"></span>
-            {{ lineStatusLabel(selectedLineInfo) }}
-          </p>
-          <ol class="card-stations">
-            <li v-for="station in stationsOfLine(selectedLineInfo)" :key="station.id">
-              <button type="button" @click="selectStation(station)">{{ stationName(station, locale) }}</button>
-            </li>
-          </ol>
-          <MarkdownView v-if="selectedLineInfo.note" :content="selectedLineInfo.note" class="card-note" />
+          <div class="card-body">
+            <h2>{{ lineName(selectedLineInfo, locale) }}</h2>
+            <p class="card-coord">
+              <span class="card-line-swatch" :style="{ background: selectedLineInfo.color }" aria-hidden="true"></span>
+              {{ lineStatusLabel(selectedLineInfo) }}
+            </p>
+            <ol class="card-stations">
+              <li v-for="station in stationsOfLine(selectedLineInfo)" :key="station.id">
+                <button type="button" @click="selectStation(station)">{{ stationName(station, locale) }}</button>
+              </li>
+            </ol>
+            <MarkdownView v-if="selectedLineInfo.note" :content="selectedLineInfo.note" class="card-note" />
+          </div>
         </aside>
       </div>
 
@@ -448,11 +454,25 @@ onMounted(load)
   top: 14px;
   left: 14px;
   width: 250px;
-  padding: 14px 16px;
+  /* 站点多 / 备注长时卡片不超出画布：卡片固定，内容区内部滚动 */
+  max-height: calc(100% - 28px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  overscroll-behavior: contain;
+  box-sizing: border-box;
   background: var(--card-color);
   border: 1px solid rgba(var(--text-color-rgb), 0.12);
   border-radius: 13px;
   box-shadow: 0 16px 36px rgba(0, 0, 0, 0.2);
+}
+
+.card-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 14px 16px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .transit-card h2 {
