@@ -59,7 +59,9 @@ def _merge_config(raw: dict | None) -> dict:
     return merged
 
 
-def _close_error(code: int | None, app: str = "whs_webpage") -> AiPeerError:
+def _close_error(
+    code: int | None, app: str = "whs_webpage", server: str = "whs_webpage"
+) -> AiPeerError:
     """把 hub 的永久性关闭码转成不再重连的提示。"""
     if code == 4005:
         return AiPeerError(
@@ -70,21 +72,21 @@ def _close_error(code: int | None, app: str = "whs_webpage") -> AiPeerError:
     if code == 4007:
         return AiPeerError(
             "hub_enroll_required",
-            f"hub 要求节点授权：先在 hub 执行 !!gamesai node token {app}，"
+            f"hub 要求节点授权：先在 hub 执行 !!gamesai node token {server}，"
             "再把 token 写入 config.json 并重启后端",
             fatal=True,
         )
     if code == 4001:
         return AiPeerError(
             "hub_token_invalid",
-            f"hub 拒绝 token（未知或已撤销）：请在 hub 重新执行 !!gamesai node token {app}，"
+            f"hub 拒绝 token（未知或已撤销）：请在 hub 重新执行 !!gamesai node token {server}，"
             "更新 config.json 后重启后端",
             fatal=True,
         )
     if code == 4008:
         return AiPeerError(
             "hub_token_expired",
-            f"hub 拒绝 token（已过期）：请在 hub 重新执行 !!gamesai node token {app}，"
+            f"hub 拒绝 token（已过期）：请在 hub 重新执行 !!gamesai node token {server}，"
             "更新 config.json 后重启后端",
             fatal=True,
         )
@@ -228,6 +230,7 @@ class GamesAIPeer:
         url = str(self._config.get("url") or "").strip()
         token = str(self._config.get("token") or "").strip()
         app = str(self._config.get("app") or "whs_webpage")
+        server = str(self._config.get("server") or app)
         async with websockets.connect(
             url,
             open_timeout=float(self._config.get("connect_timeout") or 10.0),
@@ -253,7 +256,7 @@ class GamesAIPeer:
                     ws.recv(), timeout=float(self._config.get("connect_timeout") or 10.0)
                 )
             except ConnectionClosed as exc:
-                raise _close_error(getattr(exc, "code", None), app) from exc
+                raise _close_error(getattr(exc, "code", None), app, server) from exc
             first = json.loads(raw)
             if not isinstance(first, dict):
                 raise AiPeerError("ai_handshake_failed", "GamesAI hub 握手失败", fatal=True)
@@ -282,7 +285,7 @@ class GamesAIPeer:
                 async for raw in ws:
                     self._dispatch(raw)
             except ConnectionClosed as exc:
-                raise _close_error(getattr(exc, "code", None), app) from exc
+                raise _close_error(getattr(exc, "code", None), app, server) from exc
 
     def _dispatch(self, raw) -> None:
         """分发一帧：reply 交给等待中的请求，ai_stream 事件交给对应队列。"""

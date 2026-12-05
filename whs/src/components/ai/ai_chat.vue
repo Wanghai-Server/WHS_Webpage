@@ -506,6 +506,18 @@ function onKeydown(event) {
   backdrop-filter: blur(12px);
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
   pointer-events: auto;
+  animation: ai-popup-in 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes ai-popup-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 .ai-head {

@@ -346,6 +346,9 @@ onMounted(() => {
   isMobile = mediaQuery.matches
   mediaQuery.addEventListener('change', onMediaChange)
 
+  // 预取 AI chunk，避免首次打开悬浮窗时异步组件挂载错过入场动画
+  import('./ai/ai_chat.vue').catch(() => {})
+
   playEntranceAnimation()
 })
 
@@ -724,7 +727,7 @@ onUnmounted(() => {
   position: fixed;
   top: calc(100vh - 72px); /* 24px 下边距 + 48px 高度 */
   left: 24px;
-  z-index: 2500;
+  z-index: 2600;
 
   display: flex;
   align-items: center;
