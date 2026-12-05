@@ -7,7 +7,7 @@
  * - 点击反馈卡片进入详情页 /feedback/:id。
  */
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { MessageSquare, Plus, Search, UserRound, ChevronLeft, ChevronRight } from 'lucide-vue-next'
 import Top_navbar from '../../components/top_navbar.vue'
@@ -16,9 +16,11 @@ import FeedbackEditor from '../../components/feedback_editor.vue'
 import StatusDropdown from '../../components/status_dropdown.vue'
 import { useAuth } from '../../composables/useAuth'
 import { useTips } from '../../composables/useTips'
+import { loginLocation } from '../../composables/loginRedirect'
 
 const { t } = useI18n()
 const router = useRouter()
+const route = useRoute()
 const { state: authState } = useAuth()
 const { showTip } = useTips()
 
@@ -111,7 +113,7 @@ function goDetail(id) {
 function openNew() {
   if (!isLoggedIn.value) {
     showTip('warning', t('feedback.loginToSubmit'))
-    router.push('/login')
+    router.push(loginLocation(route))
     return
   }
   editorOpen.value = true

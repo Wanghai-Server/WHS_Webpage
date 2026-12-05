@@ -1,24 +1,27 @@
 <script setup>
 import { ref, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import LoginForm from '../components/login.vue'
 import RegisterForm from '../components/register.vue'
 import Page_footer from '../components/page_footer.vue'
 import { useAuth } from '../composables/useAuth'
+import { safeRedirect } from '../composables/loginRedirect'
 
 // 登录页本身不带顶部导航栏，只有底部导航栏
 const mode = ref('login') // 'login' | 'register'
 const prefill = ref({})
 
+const route = useRoute()
 const router = useRouter()
 const { state: authState, fetchMe } = useAuth()
 
-// 已登录用户再访问 /login：先向后端校验 token，有效则直接跳转到用户页面（SPA 内 replace，等价 301）
+// 已登录用户再访问 /login：先向后端校验 token，有效则回到来源页或用户页面
 onMounted(async () => {
   if (!authState.token) return
   const user = await fetchMe()
   if (user?.uid) {
-    router.replace(`/user/${user.uid}`)
+    const fallback = `/user/${user.uid}`
+    router.replace(safeRedirect(route.query.redirect, fallback))
   }
 })
 

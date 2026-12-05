@@ -25,6 +25,7 @@ import StatusDropdown from '../../components/status_dropdown.vue'
 import { useAuth } from '../../composables/useAuth'
 import { useTips } from '../../composables/useTips'
 import { useDialogBox } from '../../composables/useDialogBox'
+import { loginLocation } from '../../composables/loginRedirect'
 
 const { t, locale } = useI18n()
 const route = useRoute()
@@ -196,7 +197,7 @@ async function submitComment() {
 }
 
 function goLogin() {
-  router.push('/login')
+  router.push(loginLocation(route))
 }
 
 watch(() => route.params.id, fetchDetail, { immediate: true })

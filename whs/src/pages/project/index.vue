@@ -8,7 +8,7 @@
  */
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { FolderKanban, Plus } from 'lucide-vue-next'
 import Top_navbar from '../../components/top_navbar.vue'
 import Page_footer from '../../components/page_footer.vue'
@@ -16,9 +16,11 @@ import ProjectCreate from '../../components/project_create.vue'
 import ProjectDetail from '../../components/project_detail.vue'
 import { useAuth } from '../../composables/useAuth'
 import { useTips } from '../../composables/useTips'
+import { loginLocation } from '../../composables/loginRedirect'
 
 const { t, locale } = useI18n()
 const router = useRouter()
+const route = useRoute()
 const { state: authState } = useAuth()
 const { showTip } = useTips()
 
@@ -130,7 +132,7 @@ function openCreate() {
   }
   if (!isLoggedIn.value) {
     showTip('warning', t('projects.loginRequired'))
-    router.push('/login')
+    router.push(loginLocation(route))
     return
   }
   if (!canCreate.value) {
