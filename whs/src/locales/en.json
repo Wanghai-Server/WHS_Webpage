@@ -15,7 +15,8 @@
         "feedback": "Feedback",
         "map": "Live Map",
         "transit": "Transit route map",
-        "projects": "Projects"
+        "projects": "Projects",
+        "ai": "AI"
     },
     "nav": {
         "title": "WHS",
@@ -24,6 +25,7 @@
         "about": "About",
         "feedback": "Feedback",
         "map": "Map",
+        "ai": "AI",
         "login": "Login / Register",
         "menu": "Menu"
     },
@@ -331,6 +333,46 @@
         "excerptEmpty": "(no content)"
     },
     "pages": {
+        "ai": {
+            "title": "WangHai AI",
+            "subtitle": "An in-site assistant powered by GamesAI",
+            "placeholder": "Ask WangHai AI…",
+            "send": "Send",
+            "stop": "Stop",
+            "thinking": "Thinking",
+            "tools": "Tool calls",
+            "empty": "Ask about server rules, gameplay, project progress and more. The AI continues the conversation you started in game.",
+            "loginRequired": "Please log in to use the AI",
+            "login": "Log in",
+            "permissionRequired": "Only official members can use the AI. Please complete the join quiz first.",
+            "noAccount": "Please bind a game account in your profile first",
+            "account": "Game account",
+            "statusChecking": "Checking AI service…",
+            "statusReady": "AI online",
+            "statusDisabled": "AI is not enabled",
+            "statusUnsupported": "This AI service does not support the web features",
+            "statusOffline": "AI service offline",
+            "close": "Close",
+            "errors": {
+                "unavailable": "The AI service is temporarily unavailable, please try again later",
+                "unsupported": "The AI service does not support the capabilities this site needs",
+                "disabled": "The AI service is not enabled for this site",
+                "forbidden": "You do not have permission to use the AI",
+                "noAccount": "Please bind a game account in your profile first",
+                "accountInvalid": "Please choose one of your own game accounts",
+                "noSession": "You have not talked to the AI in game yet; please use the in-game AI once first",
+                "empty": "Please enter a question",
+                "tooLong": "The question is too long (max 32 KiB)",
+                "invalid": "Invalid request parameters, please try again",
+                "busy": "The AI is still working on the previous round; please try again shortly",
+                "timeout": "The AI response timed out, please try again later",
+                "tooLongAnswer": "This answer was too long and has been stopped",
+                "cancelFailed": "Could not cancel; this round may have already ended",
+                "cancelled": "This round was cancelled",
+                "internal": "Internal AI service error, please try again later",
+                "failed": "The AI request failed, please try again later"
+            }
+        },
         "home": {
             "title": "WangHai Server",
             "description": "Player-centered, bringing the joy of the game back to players — a free Minecraft community integrating rail transit, building, and redstone.",

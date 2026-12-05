@@ -15,6 +15,12 @@ const routes = [
     meta: { titleKey: 'pageTitle.about'}
   },
   {
+    path: '/ai',
+    name: 'Ai',
+    component: () => import("../pages/ai.vue"),
+    meta: { titleKey: 'pageTitle.ai'}
+  },
+  {
     path: '/map',
     name: 'Map',
     component: () => import("../pages/map.vue"),
