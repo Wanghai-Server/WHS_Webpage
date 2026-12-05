@@ -480,7 +480,7 @@ function onKeydown(event) {
 }
 
 .ai-chat.mode-page {
-  flex: 1;
+  flex: none;
   width: 80%;
   max-width: none;
   height: calc(100vh - 72px);
@@ -504,7 +504,8 @@ function onKeydown(event) {
   border: 1px solid rgba(148, 163, 184, 0.15);
   -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.2);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
+  pointer-events: auto;
 }
 
 .ai-head {

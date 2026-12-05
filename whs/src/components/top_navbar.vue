@@ -278,8 +278,8 @@ function animateBreakpointSwitch() {
   const itemsSelector = isMobile
     ? '.menu-toggle, .logo, .mobile-actions'
     : scrolled.value
-      ? '.logo-text, .links a, .gs-toggle'
-      : '.logo-text, .links a, .gs-toggle, .login-btn'
+      ? '.logo-text, .links a, .gs-toggle, .nav-right .message-entry'
+      : '.logo-text, .links a, .gs-toggle, .nav-right .message-entry, .login-btn'
 
   animate(root.querySelectorAll(itemsSelector), {
     opacity: [0, 1],
@@ -313,8 +313,8 @@ function playEntranceAnimation() {
   const itemsSelector = isMobile
     ? '.menu-toggle, .logo, .mobile-actions'
     : scrolled.value
-      ? '.logo, .links a, .gs-toggle'
-      : '.logo, .links a, .gs-toggle, .login-btn'
+      ? '.logo, .links a, .gs-toggle, .nav-right .message-entry'
+      : '.logo, .links a, .gs-toggle, .nav-right .message-entry, .login-btn'
 
   // 导航栏容器整体淡入
   animate(navbarRef.value, {
@@ -745,6 +745,17 @@ onUnmounted(() => {
   transition:
     top 0.5s cubic-bezier(0.22, 1, 0.36, 1),
     left 0.5s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 悬浮助手的半透明遮罩：与消息盒子一致，但不拦截页面点击 */
+.ai-popup-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 2599;
+  background: rgba(0, 0, 0, 0.4);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+  pointer-events: none;
 }
 
 .ai-fab:hover {
