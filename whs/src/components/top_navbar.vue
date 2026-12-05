@@ -392,7 +392,7 @@ onUnmounted(() => {
         :title="t('message.title')"
         @click="openMessages"
       >
-        <Mail :size="18" />
+        <Mail :size="17" />
         <span
           v-if="unreadCount > 0 && !showMessages && !activeMessage"
           class="message-badge"
@@ -437,7 +437,7 @@ onUnmounted(() => {
         :title="t('message.title')"
         @click="openMessages"
       >
-        <Mail :size="18" />
+        <Mail :size="17" />
         <span
           v-if="unreadCount > 0 && !showMessages && !activeMessage"
           class="message-badge"
@@ -496,13 +496,14 @@ onUnmounted(() => {
   </button>
 
   <!-- AI 悬浮助手：内部直接复用独立 AI 页的同一个组件 -->
-  <Transition name="ai-popup">
-    <AiChat
-      v-if="showAi && !isAiPage"
-      mode="popup"
-      @close="showAi = false"
-      @fullscreen="openAiPage"
-    />
+  <Transition name="dialog-fade">
+    <div v-if="showAi && !isAiPage" class="ai-popup-layer">
+      <AiChat
+        mode="popup"
+        @close="showAi = false"
+        @fullscreen="openAiPage"
+      />
+    </div>
   </Transition>
 
   <!-- 消息弹窗 -->
@@ -748,18 +749,6 @@ onUnmounted(() => {
 
 .ai-fab:hover {
   color: var(--text-color);
-}
-
-/* 悬浮助手弹窗动画 */
-.ai-popup-enter-active,
-.ai-popup-leave-active {
-  transition: opacity 0.18s ease, transform 0.18s ease;
-}
-
-.ai-popup-enter-from,
-.ai-popup-leave-to {
-  opacity: 0;
-  transform: translateY(10px) scale(0.98);
 }
 
 /* 未读小红点（消息按钮右上角） */

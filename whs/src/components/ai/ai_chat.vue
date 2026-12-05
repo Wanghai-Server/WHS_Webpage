@@ -339,6 +339,7 @@ function onKeydown(event) {
               v-if="accounts.length > 1"
               :accounts="accounts"
               :model-value="account"
+              :show-remember="false"
               @update:model-value="onAccountPicked"
             />
             <span v-else class="ai-account-name">
@@ -480,11 +481,11 @@ function onKeydown(event) {
 
 .ai-chat.mode-page {
   flex: 1;
-  width: 100%;
+  width: 80%;
   max-width: none;
-  height: calc(100vh - 48px);
+  height: calc(100vh - 72px);
   min-height: 0;
-  margin: 0;
+  margin: 0 auto;
   border: none;
   border-radius: 0;
   background: transparent;
@@ -498,13 +499,12 @@ function onKeydown(event) {
   z-index: 2600;
   width: min(420px, calc(100vw - 48px));
   height: min(640px, calc(100vh - 140px));
-  border-radius: 18px;
-  background: var(--card-color);
-  background: color-mix(in srgb, var(--card-color) 78%, transparent);
-  border: 1px solid rgba(148, 163, 184, 0.22);
-  -webkit-backdrop-filter: blur(18px) saturate(150%);
-  backdrop-filter: blur(18px) saturate(150%);
-  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.22);
+  border-radius: 16px;
+  background: var(--navbar-bg);
+  border: 1px solid rgba(148, 163, 184, 0.15);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.2);
 }
 
 .ai-head {
@@ -879,7 +879,8 @@ function onKeydown(event) {
 
 @media (max-width: 768px) {
   .ai-chat.mode-page {
-    height: calc(100vh - 48px);
+    width: 100%;
+    height: calc(100vh - 72px);
     min-height: 0;
     border-radius: 0;
   }

@@ -27,7 +27,7 @@ import AiChat from '../components/ai/ai_chat.vue'
   flex: 1;
   min-height: 0;
   width: 100%;
-  padding-top: 48px;
+  padding-top: 72px;
   box-sizing: border-box;
   display: flex;
 }
