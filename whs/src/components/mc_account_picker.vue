@@ -13,6 +13,8 @@ import { rememberPlayer } from '../composables/useProjectPlayer'
 const props = defineProps({
   accounts: { type: Array, default: () => [] },
   modelValue: { type: String, default: '' },
+  // AI 设置里由父组件自动记忆，隐藏“下次保持当前选择”避免重复提示
+  showRemember: { type: Boolean, default: true },
 })
 const emit = defineEmits(['update:modelValue'])
 
@@ -50,7 +52,7 @@ function remember() {
         <span v-if="account.primary" class="picker-badge">{{ t('projects.primaryAccount') }}</span>
       </button>
     </div>
-    <button type="button" class="picker-remember" @click="remember">
+    <button v-if="showRemember" type="button" class="picker-remember" @click="remember">
       {{ t('projects.rememberAccount') }}
     </button>
   </div>

@@ -1,13 +1,15 @@
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted, defineAsyncComponent } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { animate, stagger } from 'animejs'
-import { User, Mail, Search } from 'lucide-vue-next'
+import { User, Mail, Search, Bot } from 'lucide-vue-next'
 import MessageBox from './message_box.vue'
 import MessageDetail from './message_detail.vue'
 import UserDropdown from './user_dropdown.vue'
 import GlobalSearch from './global_search.vue'
+// 悬浮助手按需加载：聊天组件较大，不进入首屏主包
+const AiChat = defineAsyncComponent(() => import('./ai/ai_chat.vue'))
 import { useAuth } from '../composables/useAuth'
 import { loginLocation } from '../composables/loginRedirect'
 
@@ -63,6 +65,7 @@ const menuOpen = ref(false)
 const navbarRef = ref(null)
 const showMessages = ref(false)
 const messageBoxRef = ref(null)
+const showAi = ref(false)
 const userMenuOpen = ref(false)
 let userMenuTimer = null
 
@@ -113,6 +116,20 @@ function openMessages() {
   fetchUnreadCount()
 }
 
+// AI 悬浮助手（与独立 AI 页共用同一个 AiChat 组件）；再次点击可收起
+function toggleAi() {
+  showAi.value = !showAi.value
+}
+
+// 悬浮窗右上角的全屏按钮：跳转到独立 AI 页
+function openAiPage() {
+  showAi.value = false
+  router.push('/ai')
+}
+
+// 独立 AI 页不再显示悬浮入口
+const isAiPage = computed(() => route.path === '/ai')
+
 // 未读系统消息数（红点）
 const unreadCount = ref(0)
 
@@ -140,6 +157,14 @@ watch(
   (token) => {
     if (token) fetchUnreadCount()
     else unreadCount.value = 0
+  }
+)
+
+// 进入独立 AI 页时收起悬浮助手，避免同时出现两个对话窗口
+watch(
+  () => route.path,
+  (path) => {
+    if (path === '/ai') showAi.value = false
   }
 )
 
@@ -253,8 +278,8 @@ function animateBreakpointSwitch() {
   const itemsSelector = isMobile
     ? '.menu-toggle, .logo, .mobile-actions'
     : scrolled.value
-      ? '.logo-text, .links a, .gs-toggle'
-      : '.logo-text, .links a, .gs-toggle, .login-btn'
+      ? '.logo-text, .links a, .gs-toggle, .nav-right .message-entry'
+      : '.logo-text, .links a, .gs-toggle, .nav-right .message-entry, .login-btn'
 
   animate(root.querySelectorAll(itemsSelector), {
     opacity: [0, 1],
@@ -288,8 +313,8 @@ function playEntranceAnimation() {
   const itemsSelector = isMobile
     ? '.menu-toggle, .logo, .mobile-actions'
     : scrolled.value
-      ? '.logo, .links a, .gs-toggle'
-      : '.logo, .links a, .gs-toggle, .login-btn'
+      ? '.logo, .links a, .gs-toggle, .nav-right .message-entry'
+      : '.logo, .links a, .gs-toggle, .nav-right .message-entry, .login-btn'
 
   // 导航栏容器整体淡入
   animate(navbarRef.value, {
@@ -320,6 +345,9 @@ onMounted(() => {
   mediaQuery = window.matchMedia(`(max-width: ${MOBILE_BREAKPOINT}px)`)
   isMobile = mediaQuery.matches
   mediaQuery.addEventListener('change', onMediaChange)
+
+  // 预取 AI chunk，避免首次打开悬浮窗时异步组件挂载错过入场动画
+  import('./ai/ai_chat.vue').catch(() => {})
 
   playEntranceAnimation()
 })
@@ -360,6 +388,19 @@ onUnmounted(() => {
         </template>
       </nav>
       <GlobalSearch />
+      <button
+        type="button"
+        class="message-entry"
+        :aria-label="t('message.title')"
+        :title="t('message.title')"
+        @click="openMessages"
+      >
+        <Mail :size="17" />
+        <span
+          v-if="unreadCount > 0 && !showMessages && !activeMessage"
+          class="message-badge"
+        >{{ unreadCount > 99 ? '99+' : unreadCount }}</span>
+      </button>
       <div class="user-menu" @mouseenter="openUserMenu" @mouseleave="closeUserMenu">
         <RouterLink :to="userLink" class="login-btn">
           <template v-if="isLoggedIn">
@@ -391,6 +432,19 @@ onUnmounted(() => {
         @click="goSearch"
       >
         <Search :size="20" />
+      </button>
+      <button
+        type="button"
+        class="message-entry message-mobile"
+        :aria-label="t('message.title')"
+        :title="t('message.title')"
+        @click="openMessages"
+      >
+        <Mail :size="17" />
+        <span
+          v-if="unreadCount > 0 && !showMessages && !activeMessage"
+          class="message-badge"
+        >{{ unreadCount > 99 ? '99+' : unreadCount }}</span>
       </button>
       <RouterLink :to="userLink" class="login-mobile">
         <template v-if="isLoggedIn">
@@ -431,20 +485,29 @@ onUnmounted(() => {
     </Transition>
   </header>
 
-  <!-- 消息图标：桌面端滚动后吸附到导航栏左侧；页首/移动端时在屏幕左下角 -->
+  <!-- AI 悬浮入口：页首/移动端在屏幕左下角，桌面端滚动后吸附到导航栏左侧；独立 AI 页不显示 -->
   <button
-    class="message-fab"
+    v-if="!isAiPage"
+    class="ai-fab"
     :class="{ attached: scrolled }"
-    :aria-label="t('message.title')"
-    @click="openMessages"
+    :aria-label="t('nav.ai')"
+    :title="t('nav.ai')"
+    :aria-pressed="showAi"
+    @click="toggleAi"
   >
-    <Mail :size="22" />
-    <!-- 未读小红点（未登录/查看消息时不显示） -->
-    <span
-      v-if="unreadCount > 0 && !showMessages && !activeMessage"
-      class="message-badge"
-    >{{ unreadCount > 99 ? '99+' : unreadCount }}</span>
+    <Bot :size="22" />
   </button>
+
+  <!-- AI 悬浮助手：内部直接复用独立 AI 页的同一个组件 -->
+  <Transition name="dialog-fade">
+    <div v-if="showAi && !isAiPage" class="ai-popup-layer">
+      <AiChat
+        mode="popup"
+        @close="showAi = false"
+        @fullscreen="openAiPage"
+      />
+    </div>
+  </Transition>
 
   <!-- 消息弹窗 -->
   <MessageBox
@@ -658,13 +721,13 @@ onUnmounted(() => {
   color: var(--text-color);
 }
 
-/* 消息图标：页首/移动端在屏幕左下角，桌面端滚动后吸附到导航栏左侧。
+/* AI 悬浮入口：页首/移动端在屏幕左下角，桌面端滚动后吸附到导航栏左侧。
    层级低于消息盒 / 消息详情遮罩（z-index 3000），打开时不会浮在弹层之上 */
-.message-fab {
+.ai-fab {
   position: fixed;
   top: calc(100vh - 72px); /* 24px 下边距 + 48px 高度 */
   left: 24px;
-  z-index: 2500;
+  z-index: 2600;
 
   display: flex;
   align-items: center;
@@ -687,7 +750,18 @@ onUnmounted(() => {
     left 0.5s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.message-fab:hover {
+/* 悬浮助手的半透明遮罩：与消息盒子一致，但不拦截页面点击 */
+.ai-popup-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 2599;
+  background: rgba(0, 0, 0, 0.4);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+  pointer-events: none;
+}
+
+.ai-fab:hover {
   color: var(--text-color);
 }
 
@@ -711,7 +785,7 @@ onUnmounted(() => {
 }
 
 /* 桌面端滚动后：吸附到导航栏左侧（镜像右侧用户圆，12px 间距） */
-.message-fab.attached {
+.ai-fab.attached {
   top: 16px;
   /* 收缩后导航为屏幕 70%：胶囊左缘在 15% 处，消息圆贴其左侧 12px（48px 圆 + 12px 间隔） */
   left: calc(15% - 60px);
@@ -845,6 +919,40 @@ onUnmounted(() => {
 .search-mobile:focus-visible {
   outline: 2px solid #ebaa28;
   outline-offset: 1px;
+}
+
+/* 导航栏消息入口（桌面端在搜索图标旁，移动端在搜索旁） */
+.message-entry {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  margin-left: 10px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--links-color);
+  line-height: 0;
+  flex: 0 0 auto;
+  cursor: pointer;
+  transition: color 0.2s ease, background-color 0.2s ease;
+}
+
+.message-entry:hover {
+  color: var(--text-color);
+  background: var(--float-bg);
+}
+
+.message-entry:focus-visible {
+  outline: 2px solid #ebaa28;
+  outline-offset: 1px;
+}
+
+.message-mobile {
+  margin-left: 0;
 }
 
 /* 移动端折叠菜单 */
@@ -983,8 +1091,15 @@ onUnmounted(() => {
     padding: 0 2px;
   }
 
-  /* 移动端消息图标始终固定在左下角，不吸附 */
-  .message-fab.attached {
+  .message-mobile {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  /* 移动端 AI 悬浮入口始终固定在左下角，不吸附 */
+  .ai-fab.attached {
     top: calc(100vh - 72px);
     left: 24px;
   }

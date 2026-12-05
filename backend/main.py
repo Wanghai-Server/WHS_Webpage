@@ -62,6 +62,11 @@ from ws_server import WsCommandServer  # noqa: E402
 
 ws_server = WsCommandServer("127.0.0.1", int(read_config().get("ws_port") or 8765))
 
+# GamesAI hub 的常驻 peer 连接：由 lifespan 启动 / 停止，供 /api/ai/* 使用。
+from ai_peer import GamesAIPeer  # noqa: E402
+
+ai_peer = GamesAIPeer()
+
 # MCDR 每 5 分钟主动上报的服务器运行数据（数据来源：RCON `tick query` + `list`，见 mcdr2web 插件）。
 # 由 ws_server 的 report_tps 指令处理器更新，/api/server/status 读取。
 _SERVER_TPS_CACHE: dict = {
@@ -767,6 +772,74 @@ ERROR_MESSAGES = {
         "zh": "工程服务暂时不可用（游戏服务器连接不可用）",
         "en": "Project service is temporarily unavailable (game server connection is offline)",
     },
+    "ai_unavailable": {
+        "zh": "AI 服务暂时不可用，请稍后再试",
+        "en": "The AI service is temporarily unavailable, please try again later",
+    },
+    "ai_unsupported": {
+        "zh": "当前 AI 服务版本不支持网页所需能力",
+        "en": "The AI service does not support the capabilities this site needs",
+    },
+    "ai_disabled": {
+        "zh": "AI 服务未对本网站开放",
+        "en": "The AI service is not enabled for this site",
+    },
+    "ai_forbidden": {
+        "zh": "你暂时没有使用 AI 的权限",
+        "en": "You do not have permission to use the AI",
+    },
+    "ai_no_account": {
+        "zh": "请先在个人中心绑定游戏账号",
+        "en": "Please bind a game account in your profile first",
+    },
+    "ai_account_invalid": {
+        "zh": "请选择属于你的游戏账号",
+        "en": "Please choose one of your own game accounts",
+    },
+    "ai_no_session": {
+        "zh": "你还没有在游戏中与 AI 对话过，请先在游戏里使用一次 AI",
+        "en": "You have not talked to the AI in game yet; please use the in-game AI once first",
+    },
+    "ai_content_empty": {
+        "zh": "请输入问题",
+        "en": "Please enter a question",
+    },
+    "ai_content_too_long": {
+        "zh": "问题过长（最多 32 KiB）",
+        "en": "The question is too long (max 32 KiB)",
+    },
+    "ai_request_invalid": {
+        "zh": "请求参数无效，请重试",
+        "en": "Invalid request parameters, please try again",
+    },
+    "ai_busy": {
+        "zh": "AI 正在处理上一轮对话，请稍后再试",
+        "en": "The AI is still working on the previous round; please try again shortly",
+    },
+    "ai_timeout": {
+        "zh": "AI 响应超时，请稍后再试",
+        "en": "The AI response timed out, please try again later",
+    },
+    "ai_stream_too_large": {
+        "zh": "本轮回答过长，已停止",
+        "en": "This answer was too long and has been stopped",
+    },
+    "ai_cancel_failed": {
+        "zh": "取消失败，本轮可能已经结束",
+        "en": "Could not cancel; this round may have already ended",
+    },
+    "ai_cancelled": {
+        "zh": "本轮已取消",
+        "en": "This round was cancelled",
+    },
+    "ai_internal": {
+        "zh": "AI 服务内部错误，请稍后再试",
+        "en": "Internal AI service error, please try again later",
+    },
+    "ai_failed": {
+        "zh": "AI 请求失败，请稍后再试",
+        "en": "The AI request failed, please try again later",
+    },
 }
 
 # 错误码 -> HTTP 状态码。
@@ -882,6 +955,23 @@ ERROR_STATUS: dict[str, int] = {
     "project_description_too_large": 413,
     "project_remark_too_large": 413,
     "project_unavailable": 503,
+    "ai_unavailable": 503,
+    "ai_unsupported": 503,
+    "ai_disabled": 403,
+    "ai_forbidden": 403,
+    "ai_no_account": 400,
+    "ai_account_invalid": 400,
+    "ai_no_session": 403,
+    "ai_content_empty": 400,
+    "ai_content_too_long": 413,
+    "ai_request_invalid": 400,
+    "ai_busy": 429,
+    "ai_timeout": 504,
+    "ai_stream_too_large": 413,
+    "ai_cancel_failed": 400,
+    "ai_cancelled": 400,
+    "ai_internal": 500,
+    "ai_failed": 500,
 }
 
 # 未收录错误码时的兜底双语消息。
@@ -929,8 +1019,12 @@ async def lifespan(app: FastAPI):
     await ws_server.start()
     ws_serve_task = asyncio.create_task(ws_server.wait_until_closed())
 
+    # 启动 GamesAI peer（后端常驻连接，浏览器不直连 hub）
+    await ai_peer.start()
+
     yield
 
+    await ai_peer.stop()
     await ws_server.stop()
     if ws_serve_task:
         await ws_serve_task
@@ -1352,6 +1446,7 @@ def _notify_exam_passed(uid: int, admin_uid: int) -> None:
 # 同一文件内（如 user.py 的 by_player_name 先于 /api/user/{uid}）同理。
 # ---------------------------------------------------------------------------
 from api.auth import router as auth_router
+from api.ai import router as ai_router
 from api.avatar import router as avatar_router
 from api.exam import router as exam_router
 from api.feedback import router as feedback_router
@@ -1380,3 +1475,4 @@ app.include_router(wiki_router)
 app.include_router(markdown_router)
 app.include_router(project_router)
 app.include_router(transit_router)
+app.include_router(ai_router)

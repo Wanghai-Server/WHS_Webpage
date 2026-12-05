@@ -15,7 +15,8 @@
         "feedback": "反馈",
         "map": "在线地图",
         "transit": "轨交路线图",
-        "projects": "工程"
+        "projects": "工程",
+        "ai": "AI"
     },
     "nav": {
         "title": "望海服务器",
@@ -24,6 +25,7 @@
         "about": "关于",
         "feedback": "反馈",
         "map": "地图",
+        "ai": "AI",
         "login": "登录/注册",
         "menu": "菜单"
     },
@@ -331,6 +333,48 @@
         "excerptEmpty": "（无内容）"
     },
     "pages": {
+        "ai": {
+            "title": "望海 AI",
+            "subtitle": "基于 GamesAI 的站内助手",
+            "placeholder": "问问望海 AI……",
+            "send": "发送",
+            "stop": "停止",
+            "thinking": "思考过程",
+            "tools": "工具调用",
+            "empty": "可以问服务器规则、玩法、工程进度等。AI 会接着你在游戏中的对话继续回答。",
+            "loginRequired": "登录后才能使用 AI",
+            "login": "去登录",
+            "permissionRequired": "正式成员才能使用 AI，请先完成入服问卷",
+            "noAccount": "请先在个人中心绑定游戏账号",
+            "account": "游戏账号",
+            "settings": "AI 设置",
+            "fullscreen": "全屏",
+            "statusChecking": "正在检查 AI 服务……",
+            "statusReady": "AI 在线",
+            "statusDisabled": "AI 未启用",
+            "statusUnsupported": "AI 服务版本不支持网页功能",
+            "statusOffline": "AI 服务离线",
+            "close": "关闭",
+            "errors": {
+                "unavailable": "AI 服务暂时不可用，请稍后再试",
+                "unsupported": "当前 AI 服务版本不支持网页所需能力",
+                "disabled": "AI 服务未对本网站开放",
+                "forbidden": "你暂时没有使用 AI 的权限",
+                "noAccount": "请先在个人中心绑定游戏账号",
+                "accountInvalid": "请选择属于你的游戏账号",
+                "noSession": "你还没有在游戏中与 AI 对话过，请先在游戏里使用一次 AI",
+                "empty": "请输入问题",
+                "tooLong": "问题过长（最多 32 KiB）",
+                "invalid": "请求参数无效，请重试",
+                "busy": "AI 正在处理上一轮对话，请稍后再试",
+                "timeout": "AI 响应超时，请稍后再试",
+                "tooLongAnswer": "本轮回答过长，已停止",
+                "cancelFailed": "取消失败，本轮可能已经结束",
+                "cancelled": "本轮已取消",
+                "internal": "AI 服务内部错误，请稍后再试",
+                "failed": "AI 请求失败，请稍后再试"
+            }
+        },
         "home": {
             "title": "望海服务器",
             "description": "以玩家为中心，将游戏的快乐还给玩家 —— 集轨交、建筑、生电于一体的自由Minecraft社区。",

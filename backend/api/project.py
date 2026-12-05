@@ -182,7 +182,7 @@ def _resolve_uid(player_name: str) -> int | None:
     return user_info_db.get_uid_by_player_name(name)
 
 
-def _user_player_names(uid: int) -> list[str]:
+def user_player_names(uid: int) -> list[str]:
     """当前用户可用的 MC 玩家名（主账号在前，随后是小号）。"""
     info = user_info_db.get_user_info(uid) or {}
     names: list[str] = []
@@ -210,7 +210,7 @@ def _claimed_by_user(project: dict, user: dict | None) -> bool:
     """当前用户的任一 MC 账号是否已认领该工程（网页按"人"去重）。"""
     if user is None:
         return False
-    names = set(_user_player_names(user["uid"]))
+    names = set(user_player_names(user["uid"]))
     claimants = {str(name) for name in (project.get("claimants") or [])}
     return bool(names & claimants)
 
@@ -273,7 +273,7 @@ def _validate_name(value) -> tuple[str | None, object | None]:
 
 def _validate_player(user: dict, value) -> tuple[str | None, object | None]:
     """校验所选 MC 玩家名属于当前用户；为空时回退主账号。"""
-    names = _user_player_names(user["uid"])
+    names = user_player_names(user["uid"])
     if not names:
         return None, _error_response("no_main_account", ERROR_STATUS.get("no_main_account", 400))
     player = str(value or "").strip()
@@ -330,7 +330,7 @@ def project_accounts(user: dict | None = Depends(get_current_user)):
     """当前用户可用于发起 / 认领的 MC 账号（主账号 + 小号）。"""
     if user is None:
         return _error_response("unauthorized", 401)
-    names = _user_player_names(user["uid"])
+    names = user_player_names(user["uid"])
     accounts = [
         {"name": name, "primary": index == 0} for index, name in enumerate(names)
     ]

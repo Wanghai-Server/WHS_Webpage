@@ -173,6 +173,14 @@
 - 多账号（主账号 + 小号）可在发起 / 认领时选择，默认主账号；「下次保持当前选择」只写浏览器 localStorage。
 - 游戏服务器离线时显示横幅并禁用写操作，列表回退 10 秒缓存并标记 stale。
 
+### 站内 AI 助手
+
+- 独立页 `/ai` 与导航栏左下角的 AI 悬浮助手共用同一个 `AiChat` 组件，独立页只做外壳，不重复实现聊天逻辑；消息入口移到导航栏搜索图标旁，原悬浮入口改为 AI。
+- 后端 `GamesAIPeer` 在 FastAPI `lifespan` 内常驻，作为客户端连接 GamesAI hub；浏览器只访问本站 `/api/ai/*`，不直连 WebSocket。
+- 账号选择与工程管理一致（`/api/projects/accounts` + `McAccountPicker` + `preferredPlayer`），不区分正版 / 离线。
+- 官网保持 `peer_access.sessions: "all"`，后端只按当前用户所选游戏名查询会话，过滤后再返回前端。
+- 工具调用只展示名称与参数，不展示执行结果；AI 服务未启用或 hub 未连接时，页面显示状态但不影响其他功能。
+
 ---
 
 ## 3. 技术栈
@@ -226,8 +234,9 @@ WHS_Webpage/
 │   ├── main.py                      # 组合根：数据库实例、token/密码/hCaptcha/SMTP、考试判分、
 │   │                                #   错误码表、全局异常处理、lifespan、路由注册
 │   ├── ws_server.py                 # 与 MCDR 插件通信的 WS 命令服务（127.0.0.1:<ws_port>）
+│   ├── ai_peer.py                   # GamesAI hub 客户端（lifespan 常驻连接 / 请求 / 流事件 / 取消）
 │   ├── requirements.txt
-│   ├── api/                         # 路由层（按业务拆分，共 113 条路由）
+│   ├── api/                         # 路由层（按业务拆分，共 116 条路由）
 │   │   ├── __init__.py
 │   │   ├── site.py                  # 服务状态 / 站点公开配置
 │   │   ├── auth.py                  # 验证码 / 注册 / 登录 / 账号信息 / 解锁
@@ -237,6 +246,7 @@ WHS_Webpage/
 │   │   ├── exam.py                  # 入服考试（考生端 + 管理端）
 │   │   ├── feedback.py              # 反馈中心（列表 / 详情 / 提交 / 编辑 / 删除 / 评论 / 状态）
 │   │   ├── project.py               # 工程管理（列表 / 发起 / 认领 / 完成 / 删除 / 描述备注；经 WS 读写 signup）
+│   │   ├── ai.py                    # 站内 AI 助手（状态 / SSE 提问 / 取消）
 │   │   ├── transit.py               # 轨交路线图（读取 / 提交 / 回退 / 校验；追加式版本库）
 │   │   ├── server.py                # 服务器实时状态
 │   │   ├── search.py                # 全站搜索（Wiki + 用户 + 反馈）
@@ -297,6 +307,7 @@ WHS_Webpage/
 │       │   ├── useEmailCode.js      # 邮箱验证码发送 / 冷却 / 重置人机验证（统一封装）
 │       │   ├── usePasswordStrength.js # 密码强度规则、低/中/高等级与熵估算
 │       │   ├── useProjectPlayer.js  # 工程账号选择记忆（仅 localStorage）
+│       │   ├── ai/api.js            # AI 助手接口（状态 / 账号 / SSE 流式提问 / 取消）
 │       │   ├── transitLayout.js     # 轨交示意图布局（15° 量化 / 贝塞尔圆角 / 站名避让）
 │       │   ├── sha256.js            # 前端密码哈希
 │       │   ├── clipboard.js
@@ -307,8 +318,9 @@ WHS_Webpage/
 │       │   │   └── colorCodes.js    # MC § 颜色 / 格式代码插件
 │       │   └── wiki/{api,locale,markdown}.js  # 维基 API / 语言状态 / Markdown 兼容层（委托统一渲染管线）
 │       ├── constants/mcPalette.js    # MC 染色方块色板（5 类 × 16 色）
-│       ├── components/              # 44 个可复用组件
+│       ├── components/              # 45 个可复用组件
 │       │   ├── 导航与公共：top_navbar / page_footer / global_search / user_dropdown / tabs / tips / dialog_box / status_dropdown / hcaptcha_box
+│       │   ├── AI：ai_chat（独立页与悬浮助手共用的聊天组件）
 │       │   ├── 工程：project_create（发起）/ project_detail（详情与操作）/ project_account_dialog（认领 / 发起确认与账号选择）/ mc_account_picker（账号选择）
 │       │   ├── 地图：transit_diagram（SVG 示意图）/ transit_picker（BlueMap 取点）
 │       │   ├── Markdown：markdown_editer（通用编辑器）/ markdown_view（统一渲染与复制 / mermaid / 公式增强）
@@ -318,8 +330,8 @@ WHS_Webpage/
 │       │   ├── 考试：exam_question / exam_editor / doc_viewer
 │       │   ├── 维基：wiki_markdown / wiki_outline / wiki_outline_node / wiki_search / wiki_page_404
 │       │   └── 管理：admin_settings / admin_user_panel / joinus_tips
-│       └── pages/                   # 20 个页面
-│           ├── home.vue / about.vue / map.vue / login.vue / user.vue / search.vue / joinus.vue / exam.vue
+│       └── pages/                   # 21 个页面
+│           ├── home.vue / about.vue / map.vue / login.vue / user.vue / search.vue / joinus.vue / exam.vue / ai.vue
 │           ├── forum/index.vue      # 论坛（静态占位）
 │           ├── feedback/            # 反馈中心：index（列表） / detail（详情）
 │           ├── project/index.vue    # 工程管理（列表 / 发起 / 详情；入口在用户下拉栏）
@@ -363,6 +375,11 @@ WHS_Webpage/
 | `server.host` / `server.port` | 游戏服务器地址，目前用于 `/api/exam/get_ip` 返回给及格考生 |
 | `server.timeout` | 保留字段，当前代码未读取 |
 | `ws_port` | 后端与 MCDR 插件通信的 WS 端口（默认 8765，仅监听环回） |
+| `gamesai.enabled` | 是否启用站内 AI 助手（默认 `false`） |
+| `gamesai.url` | GamesAI hub 的 WS / WSS 地址（默认 `ws://127.0.0.1:8080`，只允许后端连接） |
+| `gamesai.app` / `gamesai.server` | peer 身份与节点名，默认均为 `whs_webpage` |
+| `gamesai.token` | hub 为官网节点签发的 token，只放在后端，不能下发前端 |
+| `gamesai.connect_timeout` / `request_timeout` / `stream_idle_timeout` | 连接、单次请求、流空闲超时（秒） |
 
 **`data/whs_config.json`（公开）**
 
@@ -376,6 +393,53 @@ WHS_Webpage/
 **hCaptcha 注意事项**：site key 只在控制台登记的域名下生效。本地开发用 `localhost` 时需要在 [hCaptcha 控制台](https://dashboard.hcaptcha.com/) 把 `localhost` 加入允许域名，否则会提示 `localhost detected`。
 
 **试卷**：`data/exam.yml` 由管理端在线编辑（`PUT /api/admin/exam/config` 会校验后覆盖写入），也可手工编辑，重启无需重启服务（每次读取即时生效）。
+
+**接入 GamesAI（AI 助手）**
+
+现有 `data/config.json` 不会自动补 `gamesai` 段，需要手工添加；不添加时 AI 按未启用处理，其他功能不受影响。
+
+```json
+"gamesai": {
+  "enabled": true,
+  "url": "ws://127.0.0.1:8080",
+  "app": "whs_webpage",
+  "server": "whs_webpage",
+  "token": "<hub 签发的 token>",
+  "version": "1.0.0",
+  "connect_timeout": 10,
+  "request_timeout": 20,
+  "stream_idle_timeout": 180
+}
+```
+
+GamesAI hub 侧需要同时放行这个 peer：
+
+```json
+{
+  "websocket": {
+    "allow_app_id": ["whs_webpage"],
+    "peer_access": {
+      "whs_webpage": {
+        "ai": true,
+        "permission": 2,
+        "sessions": "all",
+        "raw": false
+      }
+    }
+  }
+}
+```
+
+- 首次接入时先把 `gamesai.token` 留空、`enabled` 设为 `true` 并启动后端；后端会以 `enroll: true` 连接 hub，hub 才会记录 pending。
+- 然后在 hub 执行 `!!gamesai node pending` 确认能看到 `whs_webpage`，再执行 `!!gamesai node token whs_webpage` 签发 token，把结果填进 `gamesai.token` 后重启后端。
+- 状态里出现「节点待授权 / enroll_pending」或关闭码 4007，说明还没有签发 token；4001 / 4008 表示 token 未知、被撤销或已过期；4005 表示 hub 的 `allow_app_id` 没有放行 `whs_webpage`。这些都属于不可恢复错误，后端会停止自动重连并给出提示。
+- 写了 `peer_access.whs_webpage` 后，`ai` 默认是 `false`、`permission` 默认是 `0`，所以必须显式写 `ai: true` 和合适的 `permission`。
+- 官网不发送 `console: true`，不传 `history: false`，`use_public_data` 固定为 `false`；`user` / `player` 使用当前用户选择的游戏名，权限传当前网站等级（hub 再按玩家 `permission.yml` 取较小值）。
+- `sessions` 保持 `all`：peer 是后端内网连接，不对公网开放，前端只通过本站 HTTP(S) 流式接口取数据，后端按登录用户所选账号过滤。
+- 官网只校验“是否曾经有过会话”（`session_list` + `include_live: false`），`ai_request` 自动新建会话不影响这个判断。
+- 没有稳定的 hub 错误码，官网自己做字符串到错误码的映射；`tool_result` 只有字节数，官网不展示工具执行结果。
+- 连接断开后后端按指数退避自动重连；`/api/ai/status` 可查看启用 / 连接 / 可用状态，不含 token。
+- 不要把 hub 端口暴露到公网；跨机器部署时用 WSS 或内网隧道，token 只放后端。
 
 ### 5.3 一键启动（推荐）
 
@@ -451,7 +515,7 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 
 ---
 
-## 6. HTTP API（共 113 条）
+## 6. HTTP API（共 116 条）
 
 ### 6.1 约定
 
@@ -683,11 +747,25 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 - 错误码：`project_not_found`（404）/ `project_exists`（409）/ `project_name_invalid`、`project_player_invalid`、`project_already_claimed`、`project_not_claimed`、`project_completed`（400）/ `project_permission_denied`（403）/ `project_name_too_large`、`project_description_too_large`、`project_remark_too_large`（413）/ `project_unavailable`（503）。
 - MCDR 离线：读接口回退缓存并返回 `online:false`，写接口返回 `project_unavailable`。
 
+### 6.16 AI 助手（3 条）
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|------|------|------|------|
+| GET | `/api/ai/status` | 公开 | 返回 AI 是否启用 / 已连接 / 可用及 hub 能力，不含 token |
+| POST | `/api/ai/chat` | 登录且 ≥ 2 | `{chat_id, account, content}`；校验账号归属与 `session_list` 历史后，以 SSE 返回 `start / thinking / delta / tool / notice / done / error` |
+| POST | `/api/ai/cancel` | 登录 | `{chat_id}` 取消自己发起的一轮；只有发起者能取消 |
+
+- 账号必须是当前用户的主账号或小号，账号选择与工程管理共用 `/api/projects/accounts`。
+- 浏览器不直连 GamesAI；后端保持 `sessions: "all"`，只按所选游戏名查询，过滤后再返回前端。
+- 工具调用只返回名称与参数，不返回执行结果；hub 错误文本由后端映射成官网错误码。
+
 ---
 
 ## 7. WebSocket 协议（后端 ↔ MCDR）
 
 后端在 FastAPI 生命周期内启动一个独立 WS 命令服务，只监听 `127.0.0.1:<data/config.json 的 ws_port>`（默认 8765），**无鉴权、无 TLS**，安全边界仅「只监听环回地址」。
+
+> 站内 AI 的 WS 方向相反：后端作为客户端主动连接 GamesAI hub（`gamesai.url`），同样只应由后端发起，浏览器不参与；配置见 5.2。
 
 统一消息格式（JSON）：
 
