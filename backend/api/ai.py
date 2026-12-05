@@ -7,12 +7,13 @@
 import asyncio
 import json
 import re
+import uuid
 
 from fastapi import APIRouter, Body, Depends
 from fastapi.responses import StreamingResponse
 
 from ai_peer import AiPeerError
-from api.project import _user_player_names
+from api.project import user_player_names
 from main import ERROR_STATUS, _error_response, ai_peer, get_current_user
 
 router = APIRouter()
@@ -81,7 +82,7 @@ async def ai_chat(payload: dict = Body(...), user: dict | None = Depends(get_cur
     if len(content.encode("utf-8")) > MAX_CONTENT_BYTES:
         return _error_response("ai_content_too_long", 413)
 
-    names = _user_player_names(user["uid"])
+    names = user_player_names(user["uid"])
     if not names:
         return _error_response("ai_no_account", 400)
     if account not in names:
@@ -100,6 +101,10 @@ async def ai_chat(payload: dict = Body(...), user: dict | None = Depends(get_cur
         code, _ = _map_error(exc.code)
         return _error_response(code, ERROR_STATUS.get(code, 503))
 
+    # hub 的嵌套失败：data.ok=false 时 error 才是真实原因，不能当成“没有历史”
+    if listing.get("ok") is False:
+        code, _ = _map_error(str(listing.get("error") or ""))
+        return _error_response(code, ERROR_STATUS.get(code, 403))
     if not listing.get("sessions"):
         return _error_response("ai_no_session", 403)
 
@@ -123,8 +128,13 @@ async def ai_chat(payload: dict = Body(...), user: dict | None = Depends(get_cur
 
 
 async def _stream_chat(*, uid: int, account: str, content: str, chat_id: str, permission: int):
-    """把一次 ai_request 的事件转成 SSE。"""
-    queue = ai_peer.open_stream(chat_id)
+    """把一次 ai_request 的事件转成 SSE。
+
+    ``chat_id`` 只是前端的取消句柄；发给 hub 的 ``client_request_id`` 由后端生成，
+    避免不同用户 / 标签页用相同 chat_id 时互相覆盖事件队列。
+    """
+    client_request_id = f"whs#{uid}#{uuid.uuid4().hex}"
+    queue = ai_peer.open_stream(client_request_id)
     stream_id = ""
     ended = False
     try:
@@ -136,14 +146,14 @@ async def _stream_chat(*, uid: int, account: str, content: str, chat_id: str, pe
                 "content": content,
                 "stream": True,
                 "permission": permission,
-                "client_request_id": chat_id,
+                "client_request_id": client_request_id,
                 "use_public_data": False,
                 "console": False,
             },
         )
         stream_id = str(ack.get("stream_id") or "")
         if stream_id:
-            ai_peer.bind_chat(chat_id, uid, stream_id)
+            ai_peer.bind_chat(uid, chat_id, stream_id)
         yield _sse("start", {"chat_id": chat_id, "model": ack.get("model") or ""})
 
         idle = ai_peer.stream_idle_timeout
@@ -192,13 +202,14 @@ async def _stream_chat(*, uid: int, account: str, content: str, chat_id: str, pe
         yield _sse("error", {"code": code, "message": exc.message, "retryable": retryable})
         yield _sse("done", {"ok": False, "stopped": False, "rounds": 0, "usage": None})
     except Exception as exc:  # noqa: BLE001 - 兜底，避免流中断没有任何提示
+        print(f"[ai] stream error: {type(exc).__name__}: {exc}", flush=True)
         yield _sse(
             "error",
-            {"code": "ai_internal", "message": f"{type(exc).__name__}: {exc}", "retryable": False},
+            {"code": "ai_internal", "message": "AI 服务内部错误", "retryable": False},
         )
         yield _sse("done", {"ok": False, "stopped": False, "rounds": 0, "usage": None})
     finally:
-        ai_peer.close_stream(chat_id)
+        ai_peer.close_stream(client_request_id)
         if stream_id and not ended:
             # 浏览器断开或提前结束时，尽量通知 hub 停止本轮
             try:
@@ -206,7 +217,7 @@ async def _stream_chat(*, uid: int, account: str, content: str, chat_id: str, pe
                 task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
             except RuntimeError:
                 pass
-        ai_peer.finish_chat(chat_id)
+        ai_peer.finish_chat(uid, chat_id)
 
 
 @router.post("/api/ai/cancel")
@@ -217,7 +228,7 @@ async def ai_cancel(payload: dict = Body(...), user: dict | None = Depends(get_c
     chat_id = str(payload.get("chat_id") or "").strip()
     if not CHAT_ID_RE.match(chat_id):
         return _error_response("ai_request_invalid", 400)
-    ok = await ai_peer.cancel(chat_id, user["uid"])
+    ok = await ai_peer.cancel(user["uid"], chat_id)
     if not ok:
         return _error_response("ai_cancel_failed", 400)
     return {"ok": True}

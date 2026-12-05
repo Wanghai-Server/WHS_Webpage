@@ -430,7 +430,9 @@ GamesAI hub 侧需要同时放行这个 peer：
 }
 ```
 
-- token 仍按节点流程签发：hub 上先 `!!gamesai node pending` 看到 `whs_webpage`，再 `!!gamesai node token whs_webpage`，把结果填进 `gamesai.token`。
+- 首次接入时先把 `gamesai.token` 留空、`enabled` 设为 `true` 并启动后端；后端会以 `enroll: true` 连接 hub，hub 才会记录 pending。
+- 然后在 hub 执行 `!!gamesai node pending` 确认能看到 `whs_webpage`，再执行 `!!gamesai node token whs_webpage` 签发 token，把结果填进 `gamesai.token` 后重启后端。
+- 状态里出现「节点待授权 / enroll_pending」或关闭码 4007，说明还没有签发 token；出现 4005，说明 hub 的 `allow_app_id` 没有放行 `whs_webpage`。这两种属于不可恢复错误，后端会停止自动重连并给出提示。
 - 写了 `peer_access.whs_webpage` 后，`ai` 默认是 `false`、`permission` 默认是 `0`，所以必须显式写 `ai: true` 和合适的 `permission`。
 - 官网不发送 `console: true`，不传 `history: false`，`use_public_data` 固定为 `false`；`user` / `player` 使用当前用户选择的游戏名，权限传当前网站等级（hub 再按玩家 `permission.yml` 取较小值）。
 - `sessions` 保持 `all`：peer 是后端内网连接，不对公网开放，前端只通过本站 HTTP(S) 流式接口取数据，后端按登录用户所选账号过滤。

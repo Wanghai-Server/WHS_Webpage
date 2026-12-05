@@ -9,10 +9,10 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, RouterLink } from 'vue-router'
-import { Bot, Send, Square, ChevronDown, User, X } from 'lucide-vue-next'
+import { Bot, Send, Square, ChevronDown, User, X, Maximize2, MoreVertical } from 'lucide-vue-next'
 import MarkdownView from '../markdown_view.vue'
 import McAccountPicker from '../mc_account_picker.vue'
-import { preferredPlayer } from '../../composables/useProjectPlayer'
+import { preferredPlayer, rememberPlayer } from '../../composables/useProjectPlayer'
 import { useAuth } from '../../composables/useAuth'
 import { loginLocation } from '../../composables/loginRedirect'
 import {
@@ -27,7 +27,7 @@ const props = defineProps({
   // page：独立页面；popup：悬浮助手
   mode: { type: String, default: 'page' },
 })
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'fullscreen'])
 
 const { t } = useI18n()
 const route = useRoute()
@@ -44,6 +44,8 @@ const error = ref('')
 const scrollRef = ref(null)
 const inputRef = ref(null)
 const activeChatId = ref('')
+const settingsOpen = ref(false)
+const settingsRef = ref(null)
 let controller = null
 let statusTimer = null
 
@@ -119,7 +121,24 @@ async function loadAccounts() {
 onMounted(() => {
   refreshStatus()
   loadAccounts()
+  document.addEventListener('click', closeSettingsOnOutside)
 })
+
+function closeSettingsOnOutside(event) {
+  if (!settingsOpen.value) return
+  if (settingsRef.value && settingsRef.value.contains(event.target)) return
+  settingsOpen.value = false
+}
+
+// 与工程管理保持一致：切换账号后写入本地记忆
+watch(account, (name) => {
+  if (name) rememberPlayer(name)
+})
+
+function onAccountPicked(name) {
+  account.value = name
+  settingsOpen.value = false
+}
 
 // peer 是后台异步连接的：未就绪时每 10 秒重查一次，连上后停止
 async function refreshStatus() {
@@ -139,6 +158,7 @@ onBeforeUnmount(() => {
     clearInterval(statusTimer)
     statusTimer = null
   }
+  document.removeEventListener('click', closeSettingsOnOutside)
   if (controller) controller.abort()
 })
 
@@ -270,8 +290,14 @@ async function stop() {
   const chatId = activeChatId.value
   try {
     await cancelAiChat(authState.token, chatId)
-  } catch {
-    // 取消失败不影响本地停止
+  } catch (e) {
+    // 取消失败时明确告诉用户，而不是静默当作已取消
+    const message = e instanceof AiApiError && e.message
+      ? e.message
+      : errorText('ai_cancel_failed')
+    const item = messages.value[messages.value.length - 1]
+    if (item && item.role === 'assistant') item.notice = message
+    error.value = message
   }
   if (controller) controller.abort()
 }
@@ -296,15 +322,51 @@ function onKeydown(event) {
           </span>
         </div>
       </div>
-      <button
-        v-if="mode === 'popup'"
-        type="button"
-        class="ai-close"
-        :aria-label="t('pages.ai.close')"
-        @click="emit('close')"
-      >
-        <X :size="18" />
-      </button>
+      <div class="ai-actions">
+        <div v-if="accounts.length > 0" ref="settingsRef" class="ai-settings-wrap">
+          <button
+            type="button"
+            class="ai-icon-btn"
+            :aria-label="t('pages.ai.settings')"
+            :title="t('pages.ai.settings')"
+            @click.stop="settingsOpen = !settingsOpen"
+          >
+            <MoreVertical :size="18" />
+          </button>
+          <div v-if="settingsOpen" class="ai-settings" @click.stop>
+            <span class="ai-settings-title">{{ t('pages.ai.settings') }}</span>
+            <McAccountPicker
+              v-if="accounts.length > 1"
+              :accounts="accounts"
+              :model-value="account"
+              @update:model-value="onAccountPicked"
+            />
+            <span v-else class="ai-account-name">
+              <User :size="14" />{{ account }}
+            </span>
+          </div>
+        </div>
+        <button
+          v-if="mode === 'popup'"
+          type="button"
+          class="ai-icon-btn"
+          :aria-label="t('pages.ai.fullscreen')"
+          :title="t('pages.ai.fullscreen')"
+          @click="emit('fullscreen')"
+        >
+          <Maximize2 :size="18" />
+        </button>
+        <button
+          v-if="mode === 'popup'"
+          type="button"
+          class="ai-icon-btn"
+          :aria-label="t('pages.ai.close')"
+          :title="t('pages.ai.close')"
+          @click="emit('close')"
+        >
+          <X :size="18" />
+        </button>
+      </div>
     </header>
 
     <!-- 未登录 / 权限不足 / 未绑定账号 -->
@@ -324,21 +386,6 @@ function onKeydown(event) {
     </div>
 
     <template v-else>
-      <!-- 账号选择：与工程管理一致 -->
-      <div class="ai-account">
-        <McAccountPicker
-          v-if="accounts.length > 1"
-          v-model="account"
-          :accounts="accounts"
-        />
-        <template v-else>
-          <span class="ai-account-label">{{ t('pages.ai.account') }}</span>
-          <span class="ai-account-name">
-            <User :size="14" />{{ account }}
-          </span>
-        </template>
-      </div>
-
       <div ref="scrollRef" class="ai-messages">
         <p v-if="messages.length === 0" class="ai-empty">{{ t('pages.ai.empty') }}</p>
 
@@ -432,11 +479,16 @@ function onKeydown(event) {
 }
 
 .ai-chat.mode-page {
+  flex: 1;
   width: 100%;
-  max-width: 920px;
-  height: min(760px, calc(100vh - 180px));
-  min-height: 520px;
-  margin: 0 auto;
+  max-width: none;
+  height: calc(100vh - 48px);
+  min-height: 0;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
 .ai-chat.mode-popup {
@@ -447,9 +499,16 @@ function onKeydown(event) {
   width: min(420px, calc(100vw - 48px));
   height: min(640px, calc(100vh - 140px));
   border-radius: 18px;
+  background: var(--card-color);
+  background: color-mix(in srgb, var(--card-color) 78%, transparent);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  backdrop-filter: blur(18px) saturate(150%);
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.22);
 }
 
 .ai-head {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -514,22 +573,56 @@ function onKeydown(event) {
   box-shadow: 0 0 8px rgba(34, 197, 94, 0.7);
 }
 
-.ai-close {
+.ai-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ai-settings-wrap {
+  position: relative;
+}
+
+.ai-icon-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 32px;
   height: 32px;
+  padding: 0;
   border: none;
   border-radius: 999px;
   background: transparent;
   color: var(--links-color);
   cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
 
-.ai-close:hover {
+.ai-icon-btn:hover {
   background: var(--float-bg);
   color: var(--text-color);
+}
+
+.ai-settings {
+  position: absolute;
+  top: 40px;
+  right: 0;
+  z-index: 10;
+  width: min(300px, calc(100vw - 48px));
+  padding: 14px;
+  border-radius: 14px;
+  background: var(--card-color);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
+}
+
+.ai-settings-title {
+  display: block;
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--links-color);
 }
 
 .ai-gate {
@@ -558,20 +651,6 @@ function onKeydown(event) {
   font-weight: 700;
   text-decoration: none;
   cursor: pointer;
-}
-
-.ai-account {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 12px 18px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
-}
-
-.ai-account-label {
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--links-color);
 }
 
 .ai-account-name {
@@ -800,9 +879,9 @@ function onKeydown(event) {
 
 @media (max-width: 768px) {
   .ai-chat.mode-page {
-    height: calc(100vh - 150px);
-    min-height: 420px;
-    border-radius: 16px;
+    height: calc(100vh - 48px);
+    min-height: 0;
+    border-radius: 0;
   }
 
   .ai-chat.mode-popup {

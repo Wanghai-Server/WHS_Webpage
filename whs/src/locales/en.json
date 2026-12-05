@@ -347,6 +347,8 @@
             "permissionRequired": "Only official members can use the AI. Please complete the join quiz first.",
             "noAccount": "Please bind a game account in your profile first",
             "account": "Game account",
+            "settings": "AI settings",
+            "fullscreen": "Full screen",
             "statusChecking": "Checking AI service…",
             "statusReady": "AI online",
             "statusDisabled": "AI is not enabled",

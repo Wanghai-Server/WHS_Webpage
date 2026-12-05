@@ -10,6 +10,7 @@ import uuid
 from typing import Any
 
 import websockets
+from websockets.exceptions import ConnectionClosed
 
 from data import read_config
 
@@ -38,13 +39,15 @@ class AiPeerError(Exception):
 
     :param code: 对外错误码（例如 ``ai_busy``）。
     :param retryable: 是否适合让前端稍后重试。
+    :param fatal: 是否为不可恢复的启动错误；True 时停止自动重连。
     """
 
-    def __init__(self, code: str, message: str = "", retryable: bool = False):
+    def __init__(self, code: str, message: str = "", retryable: bool = False, fatal: bool = False):
         super().__init__(message or code)
         self.code = code
         self.message = message or code
         self.retryable = retryable
+        self.fatal = fatal
 
 
 def _merge_config(raw: dict | None) -> dict:
@@ -54,6 +57,24 @@ def _merge_config(raw: dict | None) -> dict:
         if value is not None:
             merged[key] = value
     return merged
+
+
+def _close_error(code: int | None) -> AiPeerError:
+    """把 hub 的永久性关闭码转成不再重连的提示。"""
+    if code == 4005:
+        return AiPeerError(
+            "hub_app_rejected",
+            "hub 未放行 whs_webpage：请检查 allow_app_id 是否包含 whs_webpage",
+            fatal=True,
+        )
+    if code == 4007:
+        return AiPeerError(
+            "hub_enroll_required",
+            "hub 要求节点授权：先在 hub 执行 !!gamesai node token whs_webpage，"
+            "再把 token 写入 config.json 并重启后端",
+            fatal=True,
+        )
+    return AiPeerError("ai_unavailable", "与 GamesAI 的连接已断开", retryable=True)
 
 
 class GamesAIPeer:
@@ -70,8 +91,8 @@ class GamesAIPeer:
         self._last_error = ""
         self._pending: dict[str, asyncio.Future] = {}
         self._streams: dict[str, asyncio.Queue] = {}
-        self._stream_ids: dict[str, str] = {}
-        self._owners: dict[str, int] = {}
+        # (uid, 前端 chat_id) -> hub stream_id；按用户隔离，避免多用户 / 多标签页互相覆盖
+        self._chat_streams: dict[tuple[int, str], str] = {}
         # 延迟到事件循环存在时创建，避免在模块导入阶段绑定到错误的 loop
         self._send_lock: asyncio.Lock | None = None
 
@@ -124,10 +145,7 @@ class GamesAIPeer:
             self._last_error = "hub 地址为空"
             print("[gamesai] 未配置 hub 地址，跳过连接", flush=True)
             return
-        if not str(self._config.get("token") or "").strip():
-            self._last_error = "token 为空"
-            print("[gamesai] 未配置 peer token，跳过连接", flush=True)
-            return
+        # token 为空时仍然启动：先以 enroll 模式向 hub 登记，等运维签发 token 后再重启
         self._stopping = False
         if self._send_lock is None:
             self._send_lock = asyncio.Lock()
@@ -161,7 +179,7 @@ class GamesAIPeer:
     # 连接与读取
     # ------------------------------------------------------------------
     async def _run(self) -> None:
-        """连接失败后按指数退避重连，直到任务被取消。"""
+        """连接失败后按指数退避重连；不可恢复的启动错误则停止重连。"""
         delay = 1.0
         while not self._stopping:
             try:
@@ -169,9 +187,16 @@ class GamesAIPeer:
                 delay = 1.0
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:  # noqa: BLE001 - 任何异常都不应终止重连
-                self._last_error = f"{type(exc).__name__}: {exc}"
-                print(f"[gamesai] 连接中断：{self._last_error}", flush=True)
+            except AiPeerError as exc:
+                self._last_error = exc.message
+                print(f"[gamesai] {exc.code}: {exc.message}", flush=True)
+                if exc.fatal:
+                    print("[gamesai] 已停止自动重连，请按提示处理后重启后端", flush=True)
+                    break
+            except Exception as exc:  # noqa: BLE001 - 网络异常按可恢复处理
+                # 对外只给稳定的提示，避免把 hub 的内部地址等细节带到前端
+                self._last_error = "无法连接 GamesAI hub（网络或地址错误）"
+                print(f"[gamesai] 连接中断：{type(exc).__name__}: {exc}", flush=True)
             finally:
                 self._connected = False
                 self._fail_pending("ai_unavailable", "与 GamesAI 的连接已断开")
@@ -181,8 +206,13 @@ class GamesAIPeer:
             delay = min(delay * 2, MAX_RECONNECT_DELAY)
 
     async def _connect_and_read(self) -> None:
-        """建立连接、完成握手，然后持续读取帧直到断开。"""
+        """建立连接、完成握手，然后持续读取帧直到断开。
+
+        token 为空时 hello 带 ``enroll: true``，让 hub 记录 pending，
+        之后才能用 ``!!gamesai node token whs_webpage`` 签发。
+        """
         url = str(self._config.get("url") or "").strip()
+        token = str(self._config.get("token") or "").strip()
         async with websockets.connect(
             url,
             open_timeout=float(self._config.get("connect_timeout") or 10.0),
@@ -198,24 +228,46 @@ class GamesAIPeer:
                 "server": str(self._config.get("server") or "whs_webpage"),
                 "version": str(self._config.get("version") or "1.0.0"),
                 "features": list(REQUIRED_FEATURES),
-                "token": str(self._config.get("token") or ""),
+                "token": token,
             }
+            if not token:
+                hello["enroll"] = True
             await ws.send(json.dumps(hello, ensure_ascii=False))
-            raw = await asyncio.wait_for(
-                ws.recv(), timeout=float(self._config.get("connect_timeout") or 10.0)
-            )
-            ack = json.loads(raw)
-            if not isinstance(ack, dict) or ack.get("type") != "hello_ack":
-                raise AiPeerError("ai_handshake_failed", "hub 未返回 hello_ack")
-            self._features = {str(item) for item in (ack.get("features") or []) if isinstance(item, str)}
-            self._hub_name = str(ack.get("hub") or "")
+            try:
+                raw = await asyncio.wait_for(
+                    ws.recv(), timeout=float(self._config.get("connect_timeout") or 10.0)
+                )
+            except ConnectionClosed as exc:
+                raise _close_error(getattr(exc, "code", None)) from exc
+            first = json.loads(raw)
+            if not isinstance(first, dict):
+                raise AiPeerError("ai_handshake_failed", "GamesAI hub 握手失败", fatal=True)
+            if first.get("type") == "enroll_pending":
+                raise AiPeerError(
+                    "enroll_pending",
+                    "节点待授权：请在 GamesAI hub 执行 !!gamesai node token whs_webpage，"
+                    "把 token 写入 config.json 的 gamesai.token 后重启后端",
+                    fatal=True,
+                )
+            if first.get("type") != "hello_ack":
+                raise AiPeerError("ai_handshake_failed", "GamesAI hub 握手失败", fatal=True)
+            self._features = {
+                str(item) for item in (first.get("features") or []) if isinstance(item, str)
+            }
+            self._hub_name = str(first.get("hub") or "")
             self._connected = True
             self._last_error = ""
-            print(f"[gamesai] 已连接 hub {self._hub_name or '?'}，features={sorted(self._features)}", flush=True)
+            print(
+                f"[gamesai] 已连接 hub {self._hub_name or '?'}，features={sorted(self._features)}",
+                flush=True,
+            )
             if not self.available:
                 print("[gamesai] hub 未声明 ai_stream / session_api，AI 功能不可用", flush=True)
-            async for raw in ws:
-                self._dispatch(raw)
+            try:
+                async for raw in ws:
+                    self._dispatch(raw)
+            except ConnectionClosed as exc:
+                raise _close_error(getattr(exc, "code", None)) from exc
 
     def _dispatch(self, raw) -> None:
         """分发一帧：reply 交给等待中的请求，ai_stream 事件交给对应队列。"""
@@ -297,20 +349,16 @@ class GamesAIPeer:
     def close_stream(self, client_request_id: str) -> None:
         self._streams.pop(client_request_id, None)
 
-    def bind_chat(self, chat_id: str, uid: int, stream_id: str) -> None:
-        """记录 chat_id -> hub stream_id，供取消接口使用。"""
-        self._stream_ids[chat_id] = stream_id
-        self._owners[chat_id] = uid
+    def bind_chat(self, uid: int, chat_id: str, stream_id: str) -> None:
+        """记录 (uid, chat_id) -> hub stream_id，供取消接口使用。"""
+        self._chat_streams[(uid, chat_id)] = stream_id
 
-    def finish_chat(self, chat_id: str) -> None:
-        self._stream_ids.pop(chat_id, None)
-        self._owners.pop(chat_id, None)
+    def finish_chat(self, uid: int, chat_id: str) -> None:
+        self._chat_streams.pop((uid, chat_id), None)
 
-    async def cancel(self, chat_id: str, uid: int) -> bool:
-        """取消自己发起的流；chat_id 与用户不匹配时返回 False。"""
-        if self._owners.get(chat_id) != uid:
-            return False
-        stream_id = self._stream_ids.get(chat_id)
+    async def cancel(self, uid: int, chat_id: str) -> bool:
+        """取消自己发起的流；没有对应流时返回 False。"""
+        stream_id = self._chat_streams.get((uid, chat_id))
         if not stream_id:
             return False
         return await self.cancel_stream(stream_id)

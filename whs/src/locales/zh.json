@@ -347,6 +347,8 @@
             "permissionRequired": "正式成员才能使用 AI，请先完成入服问卷",
             "noAccount": "请先在个人中心绑定游戏账号",
             "account": "游戏账号",
+            "settings": "AI 设置",
+            "fullscreen": "全屏",
             "statusChecking": "正在检查 AI 服务……",
             "statusReady": "AI 在线",
             "statusDisabled": "AI 未启用",

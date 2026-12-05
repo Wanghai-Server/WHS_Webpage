@@ -51,7 +51,6 @@ const links = computed(() => {
     { key: 'nav.forum', label: t('nav.forum'), route: '/forum' },
     { key: 'nav.map', label: t('nav.map'), route: '/map' },
     { key: 'nav.wiki', label: t('nav.wiki'), route: '/wiki' },
-    { key: 'nav.ai', label: t('nav.ai'), route: '/ai' },
     { key: 'nav.about', label: t('nav.about'), route: '/about' },
   ]
 })
@@ -117,10 +116,19 @@ function openMessages() {
   fetchUnreadCount()
 }
 
-// AI 悬浮助手（与独立 AI 页共用同一个 AiChat 组件）
-function openAi() {
-  showAi.value = true
+// AI 悬浮助手（与独立 AI 页共用同一个 AiChat 组件）；再次点击可收起
+function toggleAi() {
+  showAi.value = !showAi.value
 }
+
+// 悬浮窗右上角的全屏按钮：跳转到独立 AI 页
+function openAiPage() {
+  showAi.value = false
+  router.push('/ai')
+}
+
+// 独立 AI 页不再显示悬浮入口
+const isAiPage = computed(() => route.path === '/ai')
 
 // 未读系统消息数（红点）
 const unreadCount = ref(0)
@@ -384,7 +392,7 @@ onUnmounted(() => {
         :title="t('message.title')"
         @click="openMessages"
       >
-        <Mail :size="20" />
+        <Mail :size="18" />
         <span
           v-if="unreadCount > 0 && !showMessages && !activeMessage"
           class="message-badge"
@@ -429,7 +437,7 @@ onUnmounted(() => {
         :title="t('message.title')"
         @click="openMessages"
       >
-        <Mail :size="20" />
+        <Mail :size="18" />
         <span
           v-if="unreadCount > 0 && !showMessages && !activeMessage"
           class="message-badge"
@@ -474,19 +482,28 @@ onUnmounted(() => {
     </Transition>
   </header>
 
-  <!-- AI 悬浮入口：页首/移动端在屏幕左下角，桌面端滚动后吸附到导航栏左侧 -->
+  <!-- AI 悬浮入口：页首/移动端在屏幕左下角，桌面端滚动后吸附到导航栏左侧；独立 AI 页不显示 -->
   <button
+    v-if="!isAiPage"
     class="ai-fab"
     :class="{ attached: scrolled }"
     :aria-label="t('nav.ai')"
     :title="t('nav.ai')"
-    @click="openAi"
+    :aria-pressed="showAi"
+    @click="toggleAi"
   >
     <Bot :size="22" />
   </button>
 
   <!-- AI 悬浮助手：内部直接复用独立 AI 页的同一个组件 -->
-  <AiChat v-if="showAi" mode="popup" @close="showAi = false" />
+  <Transition name="ai-popup">
+    <AiChat
+      v-if="showAi && !isAiPage"
+      mode="popup"
+      @close="showAi = false"
+      @fullscreen="openAiPage"
+    />
+  </Transition>
 
   <!-- 消息弹窗 -->
   <MessageBox
@@ -733,6 +750,18 @@ onUnmounted(() => {
   color: var(--text-color);
 }
 
+/* 悬浮助手弹窗动画 */
+.ai-popup-enter-active,
+.ai-popup-leave-active {
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.ai-popup-enter-from,
+.ai-popup-leave-to {
+  opacity: 0;
+  transform: translateY(10px) scale(0.98);
+}
+
 /* 未读小红点（消息按钮右上角） */
 .message-badge {
   position: absolute;
@@ -895,14 +924,16 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 40px;
-  height: 40px;
-  margin-left: 6px;
+  width: 34px;
+  height: 34px;
+  margin-left: 10px;
   padding: 0;
   border: none;
   border-radius: 999px;
   background: transparent;
   color: var(--links-color);
+  line-height: 0;
+  flex: 0 0 auto;
   cursor: pointer;
   transition: color 0.2s ease, background-color 0.2s ease;
 }
