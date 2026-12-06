@@ -500,7 +500,8 @@ function onKeydown(event) {
     </header>
 
     <!-- 左侧会话抽屉：列出当前账号的全部轮次（预览截断） -->
-    <div v-if="drawerOpen" class="ai-drawer-layer" @click.self="drawerOpen = false">
+    <Transition name="drawer">
+      <div v-if="drawerOpen" class="ai-drawer-layer" @click.self="drawerOpen = false">
       <aside class="ai-drawer" role="dialog" :aria-label="t('pages.ai.history')">
         <header class="ai-drawer-head">
           <h3>{{ t('pages.ai.history') }}</h3>
@@ -531,7 +532,8 @@ function onKeydown(event) {
           </template>
         </div>
       </aside>
-    </div>
+      </div>
+    </Transition>
 
     <!-- 未登录 / 权限不足 / 未绑定账号 -->
     <div v-if="!isLoggedIn" class="ai-gate">
@@ -864,17 +866,36 @@ function onKeydown(event) {
   -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
   box-shadow: 8px 0 32px rgba(0, 0, 0, 0.12);
-  animation: ai-drawer-in 0.2s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-@keyframes ai-drawer-in {
-  from {
-    opacity: 0;
-    transform: translateX(-12px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
+/* 左侧会话抽屉：打开/关闭共用同一组过渡（Vue <Transition name="drawer">） */
+.drawer-enter-active,
+.drawer-leave-active {
+  transition: opacity 0.2s ease;
+}
+
+.drawer-enter-from,
+.drawer-leave-to {
+  opacity: 0;
+}
+
+.drawer-enter-active .ai-drawer,
+.drawer-leave-active .ai-drawer {
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+}
+
+.drawer-enter-from .ai-drawer,
+.drawer-leave-to .ai-drawer {
+  opacity: 0;
+  transform: translateX(-12px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .drawer-enter-active,
+  .drawer-leave-active,
+  .drawer-enter-active .ai-drawer,
+  .drawer-leave-active .ai-drawer {
+    transition: none;
   }
 }
 
