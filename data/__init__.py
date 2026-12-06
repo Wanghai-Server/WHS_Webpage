@@ -29,6 +29,26 @@ def _secret_default_config() -> dict:
         "ws_token": "",
         # 会话 Cookie：cookie_secure 取 "auto"（按请求 scheme 判断）或 true/false
         "auth": {"cookie_secure": "auto"},
+        # 登录安全：可信代理、离线 GeoIP、异地风险与保留期
+        "security": {
+            "trusted_proxies": ["127.0.0.1/32", "::1/128"],
+            "real_ip_header": "X-Real-IP",
+            "geoip": {
+                "enabled": True,
+                "database": "data/geoip/dbip-city-lite.mmdb",
+            },
+            "login_ip": {
+                "mode": "risk",
+                "lookback_days": 180,
+                "challenge_new_country": True,
+                "notify_medium": True,
+            },
+            "retention": {
+                "login_events_days": 180,
+                "session_days": 30,
+                "ip_history_days": 180,
+            },
+        },
         # GamesAI hub 的 peer 连接（后端常驻，浏览器不直连）
         "gamesai": {
             "enabled": False,

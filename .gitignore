@@ -7,3 +7,4 @@ __pycache__/
 /.dsh-vision-toolkit
 /logs/
 /.dsh-verify
+/data/geoip/

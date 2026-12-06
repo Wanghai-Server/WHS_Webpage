@@ -10,10 +10,10 @@
 2. data/ 下全部 Python 文件的语法编译；
 3. 考试配置解析 data/exam.py：合法配置规范化、非法配置被拒绝、填空答案规范化；
 4. 颜色代码剥离工具 data/main/database/text_utils.py；
-5. 六个 SQLite 数据库（users/user_info、messages、feedback、exam、wiki、uploads）
+5. 七个 SQLite 数据库（users/user_info、messages、feedback、exam、wiki、uploads、security）
    的真实建表与增删查改，以及维基欢迎页种子内容；其中 users 表验证
    ``token_version`` 列及旧库迁移，user_info 验证 ``alt_creations`` 小号创建台账，
-   upload_data.db 验证上传记录与配额统计（total_bytes / bytes_since）。
+   upload_data.db 验证上传记录与配额统计（total_bytes / bytes_since）；security_data.db 验证登录事件/已知 IP/安全会话。
 
 隔离策略：把 basic_database.DATABASE_DIR 重定向到临时目录后再建库，
 因此不会读写仓库里的 data/database/ 真实数据（可安全重复运行）。
@@ -26,6 +26,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -617,10 +618,32 @@ def check_databases() -> None:
             legacy_db.close()
             legacy_path.unlink(missing_ok=True)
 
+        from data.main.database.security_database import SecurityDatabase
+
+        sec_db = SecurityDatabase()
+        sec_db.connect()
+        try:
+            check("login_events" in sec_db.list_tables(), "login_events 表已创建")
+            now = int(time.time())
+            sec_db.add_login_event(
+                uid=uid1, identifier_hash="ci", ip="114.114.114.114", ip_version=4,
+                geo={"country_code": "CN"}, result="success", created_at=now,
+            )
+            sec_db.upsert_known_ip(uid1, "114.114.114.114", 4, {"country_code": "CN"}, now)
+            sec_db.create_session(
+                session_key="ci-session", uid=uid1, ip="114.114.114.114", ip_version=4,
+                geo={"country_code": "CN"}, now=now,
+            )
+            check(len(sec_db.list_login_events(uid1)) == 1, "登录事件可写入/读取")
+            check(len(sec_db.list_successful_ips(uid1, now - 60)) == 1, "已知 IP 可写入/读取")
+            check(len(sec_db.list_sessions(uid1)) == 1, "安全会话可写入/读取")
+        finally:
+            sec_db.close()
+
         db_files = sorted(p.name for p in temp_dir.glob("*.db"))
         check(
-            len(db_files) == 6,
-            f"生成 6 个数据库文件（实际 {len(db_files)} 个：{', '.join(db_files)}）",
+            len(db_files) == 7,
+            f"生成 7 个数据库文件（实际 {len(db_files)} 个：{', '.join(db_files)}）",
         )
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)

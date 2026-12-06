@@ -5,7 +5,7 @@
 - 后端：backend/venv 的解释器运行 uvicorn（127.0.0.1:7777，dev 模式带 --reload）；
 - 前端：whs/ 目录下运行 Vite
     dev  模式 -> npm run dev（开发服务器，5173）
-    prod 模式 -> 先 npm run build，再 npm run preview（dist 产物 + /api 代理，5173）
+    prod 模式 -> 先 npm run build；由 nginx 托管 whs/dist 并反代 /api（不再启动 vite preview）
 
 两者的 stdout/stderr 会实时转发到终端（[HH:MM:SS.mmm] [来源] 行），
 同时写入 logs/<启动时间>.log（[YYYY-MM-DD HH:MM:SS.mmm] [来源] 行）。
@@ -292,8 +292,10 @@ def backend_command(dev: bool) -> list[str]:
 
 
 def frontend_command(mode: str, npm: list[str]) -> list[str]:
-    script = "dev" if mode == "dev" else "preview"
-    return [*npm, "run", script]
+    # 生产模式不再启动 vite preview；whs/dist 由 nginx 托管（L-1）。
+    if mode != "dev":
+        return []
+    return [*npm, "run", "dev"]
 
 
 def backend_env() -> dict[str, str]:
@@ -367,14 +369,14 @@ def parse_args() -> argparse.Namespace:
             "示例：\n"
             "  python manage.py            # 交互选择\n"
             "  python manage.py --dev      # 开发环境\n"
-            "  python manage.py --prod     # 生产环境（先 build 再 preview）\n"
+            "  python manage.py --prod     # 生产环境（build 后由 nginx 托管）\n"
             "运行中输入 stop / quit / exit 回车，或按 Ctrl+C 停止。"
         ),
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--dev", action="store_true", help="前端开发环境（npm run dev）")
     group.add_argument(
-        "--prod", action="store_true", help="前端生产环境（npm run build + npm run preview）"
+        "--prod", action="store_true", help="生产环境（npm run build；dist 由 nginx 托管）"
     )
     return parser.parse_args()
 
@@ -388,7 +390,7 @@ def resolve_mode(args: argparse.Namespace) -> str | None:
 
     print("请选择前端运行环境：")
     print("  [1] 开发环境 dev  —— npm run dev（带热更新，后端 --reload）")
-    print("  [2] 生产环境 prod —— npm run build + npm run preview（后端不带 --reload）")
+    print("  [2] 生产环境 prod —— npm run build（dist 由 nginx 托管，后端不带 --reload）")
     while True:
         try:
             answer = input("请输入 1 或 2（直接回车 = 1，Ctrl+C 取消）：").strip()
@@ -450,25 +452,28 @@ def _emit_banner(logger: Logger, dev: bool, npm: list[str], log_path: Path) -> N
     logger.emit("manager", "WHS Webpage 启动管理器")
     logger.emit("manager", f"模式：{mode_text}")
     logger.emit("manager", f"后端命令：{' '.join(backend_command(dev))}（cwd={BACKEND_DIR}）")
-    frontend_plan = "npm run build + npm run preview" if not dev else "npm run dev"
-    logger.emit("manager", f"前端命令：{frontend_plan}（cwd={FRONTEND_DIR}）")
+    frontend_plan = "npm run dev" if dev else "nginx 托管 whs/dist（不再启动 vite preview）"
+    logger.emit("manager", f"前端方案：{frontend_plan}（cwd={FRONTEND_DIR}）")
     logger.emit("manager", f"日志文件：{log_path}")
     logger.emit("manager", "=" * 66)
 
 
-def _emit_ready(logger: Logger, dev: bool, backend: ManagedProcess, frontend: ManagedProcess, log_path: Path) -> None:
+def _emit_ready(logger: Logger, dev: bool, backend: ManagedProcess, frontend: ManagedProcess | None, log_path: Path) -> None:
     logger.emit("manager", "-" * 66)
     logger.emit("manager", f"后端已启动：{BACKEND_URL}（pid={backend.proc.pid}）")
-    logger.emit(
-        "manager",
-        f"前端已启动：{FRONTEND_URL}（pid={frontend.proc.pid}）"
-        + ("" if dev else "，服务的是 whs/dist 构建产物"),
-    )
-    logger.emit("manager", f"前端若因端口占用自动换端口，请以日志中的 Local URL 为准。")
+    if frontend is not None:
+        logger.emit(
+            "manager",
+            f"前端已启动：{FRONTEND_URL}（pid={frontend.proc.pid}）"
+            + ("" if dev else "，服务的是 whs/dist 构建产物"),
+        )
+        logger.emit("manager", "前端若因端口占用自动换端口，请以日志中的 Local URL 为准。")
+    else:
+        logger.emit("manager", "生产模式：请用 nginx 托管 whs/dist，并将 /api 反代到后端。")
+        logger.emit("manager", "README 第 11.3 节提供了 nginx 示例。")
     logger.emit("manager", f"日志：{log_path}")
     logger.emit("manager", "输入 stop / quit / exit 回车，或按 Ctrl+C 停止（先停前端，再停后端）。")
     logger.emit("manager", "-" * 66)
-
 
 def _monitor(
     stop_event: threading.Event,
@@ -543,14 +548,17 @@ def main() -> int:
         backend.start()
         logger.emit("manager", f"后端进程已启动（pid={backend.proc.pid}）")
 
-        frontend = ManagedProcess(
-            "frontend",
-            frontend_command(mode, npm),
-            FRONTEND_DIR,
-            logger,
-        )
-        frontend.start()
-        logger.emit("manager", f"前端进程已启动（pid={frontend.proc.pid}）")
+        if dev:
+            frontend = ManagedProcess(
+                "frontend",
+                frontend_command(mode, npm),
+                FRONTEND_DIR,
+                logger,
+            )
+            frontend.start()
+            logger.emit("manager", f"前端进程已启动（pid={frontend.proc.pid}）")
+        else:
+            logger.emit("manager", "生产模式：不启动 vite preview；请用 nginx 托管 whs/dist。")
 
         _emit_ready(logger, dev, backend, frontend, log_path)
 
@@ -568,7 +576,7 @@ def main() -> int:
                 "当前终端不支持输入指令（stdin 非交互），请用 Ctrl+C 或信号停止。",
             )
 
-        stop_reason = _monitor(stop_event, state, [backend, frontend], logger)
+        stop_reason = _monitor(stop_event, state, [p for p in (backend, frontend) if p is not None], logger)
     except KeyboardInterrupt:
         stop_reason = "Ctrl+C"
         logger.emit("manager", "收到 Ctrl+C。")

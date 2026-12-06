@@ -1,62 +1,51 @@
 /**
- * 极简 HTML 白名单消毒器（用于 mammoth 解析 docx 后的输出）。
+ * docx 预览 HTML 消毒器：使用 DOMPurify，不再维护手写白名单。
  *
- * 为什么不引入 DOMPurify：项目要尽量少依赖，而 docx 预览只需要一组固定的
- * 排版标签。这里用 DOMParser 解析后按标签/属性白名单重建，未知标签展开为文本、
- * 未知属性全部丢弃，链接与图片校验协议（阻断 javascript:/data:text/html 等）。
+ * 只允许 mammoth 输出中常见的排版标签；未知标签/属性、SVG/Math/template
+ * 子树、脚本 URL 都由 DOMPurify 处理。链接与图片在消毒后再做协议二次校验。
  */
+import DOMPurify from 'dompurify'
 
-const ALLOWED_TAGS = {
-  P: [],
-  H1: [], H2: [], H3: [], H4: [], H5: [], H6: [],
-  UL: [], OL: [], LI: [],
-  STRONG: [], EM: [], B: [], I: [], U: [], S: [], BR: [],
-  BLOCKQUOTE: [], PRE: [], CODE: [],
-  TABLE: [], THEAD: [], TBODY: [], TFOOT: [], TR: [], TD: [], TH: [],
-  IMG: ['src', 'alt', 'width', 'height'],
-  A: ['href'],
-  SPAN: [],
-  SUP: [], SUB: [],
-}
+const ALLOWED_TAGS = [
+  'div', 'p',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'ul', 'ol', 'li',
+  'strong', 'em', 'b', 'i', 'u', 's', 'br',
+  'blockquote', 'pre', 'code',
+  'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th',
+  'img', 'a', 'span', 'sup', 'sub',
+]
+
+const ALLOWED_ATTR = ['src', 'alt', 'width', 'height', 'href']
 
 const SAFE_URL_RE = /^(https?:|mailto:|tel:|#|\/(?!\/))/i
 const SAFE_IMG_RE = /^(https?:|data:image\/(png|jpe?g|gif|webp)|blob:|\/(?!\/))/i
 
-function sanitizeNode(node) {
-  for (const child of Array.from(node.children)) {
-    const tag = (child.tagName || '').toUpperCase()
-    if (!Object.prototype.hasOwnProperty.call(ALLOWED_TAGS, tag)) {
-      // 未知标签：保留其文本/子节点，去掉标签本身
-      child.replaceWith(...Array.from(child.childNodes))
-      continue
-    }
-    const allowedAttrs = ALLOWED_TAGS[tag]
-    for (const attr of Array.from(child.attributes)) {
-      if (!allowedAttrs.includes(attr.name.toLowerCase())) {
-        child.removeAttribute(attr.name)
-      }
-    }
-    if (tag === 'A') {
-      const href = child.getAttribute('href') || ''
-      if (!SAFE_URL_RE.test(href)) child.removeAttribute('href')
-      child.setAttribute('rel', 'noopener noreferrer')
-      child.setAttribute('target', '_blank')
-    }
-    if (tag === 'IMG') {
-      const src = child.getAttribute('src') || ''
-      if (!SAFE_IMG_RE.test(src)) child.removeAttribute('src')
-      child.setAttribute('referrerpolicy', 'no-referrer')
-    }
-    sanitizeNode(child)
-  }
-}
-
 export function sanitizeHtml(html) {
   if (!html) return ''
-  const parsed = new DOMParser().parseFromString(`<div>${html}</div>`, 'text/html')
-  const root = parsed.body.firstElementChild
+  const clean = DOMPurify.sanitize(html, {
+    ALLOWED_TAGS,
+    ALLOWED_ATTR,
+    ALLOW_DATA_ATTR: false,
+    FORBID_TAGS: ['svg', 'math', 'template'],
+    KEEP_CONTENT: true,
+  })
+  const template = document.createElement('template')
+  template.innerHTML = clean
+  const root = template.content.firstElementChild
   if (!root) return ''
-  sanitizeNode(root)
+
+  root.querySelectorAll('a').forEach((anchor) => {
+    const href = anchor.getAttribute('href') || ''
+    if (!SAFE_URL_RE.test(href)) anchor.removeAttribute('href')
+    anchor.setAttribute('rel', 'noopener noreferrer')
+    anchor.setAttribute('target', '_blank')
+  })
+  root.querySelectorAll('img').forEach((image) => {
+    const src = image.getAttribute('src') || ''
+    if (!SAFE_IMG_RE.test(src)) image.removeAttribute('src')
+    image.setAttribute('referrerpolicy', 'no-referrer')
+  })
   return root.innerHTML
 }
 

@@ -9,6 +9,7 @@
 文件类型、大小限制与 Wiki 媒体上传完全一致（见 :mod:`api.media_upload`）。
 """
 from pathlib import Path
+import uuid
 
 from fastapi import APIRouter, Depends, File, UploadFile
 
@@ -18,12 +19,11 @@ from api.media_upload import (
     media_type,
     original_name,
     read_upload,
-    save_upload,
     serve_upload,
     size_limit,
 )
 from main import _error_response, get_current_user
-from upload_store import enforce_quota, register_upload
+from upload_store import save_upload_atomic
 
 router = APIRouter()
 
@@ -54,16 +54,11 @@ async def markdown_upload(
         return _error_response("markdown_upload_too_large", 413)
     if not data:
         return _error_response("markdown_upload_unsupported", 400)
-    # 配额必须在落盘前校验，避免超限文件写入磁盘（UploadError 由 main 统一处理）
-    enforce_quota(user, len(data))
-    name = save_upload(MARKDOWN_UPLOAD_DIR, data, ext)
-    register_upload(
-        user,
-        "markdown",
-        name,
-        len(data),
+    name = f"{uuid.uuid4().hex}.{ext}"
+    # 配额、落盘、台账登记在同一临界区完成（M-3）
+    save_upload_atomic(
+        user, "markdown", MARKDOWN_UPLOAD_DIR, name, data,
         original_name=original_name(file.filename),
-        data=data,
     )
     return {
         "success": True,
