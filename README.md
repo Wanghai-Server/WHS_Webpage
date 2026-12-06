@@ -862,7 +862,7 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 
 目录 `mcdr_connecter_plugin/`：
 
-- 元数据（`mcdreforged.plugin.json` 与代码内 `PLUGIN_METADATA` 一致）：`id=mcdr2web`、`version=0.2.0`、`name=MCDR to Web`。
+- 元数据（`mcdreforged.plugin.json` 与代码内 `PLUGIN_METADATA` 一致）：`id=mcdr2web`、`version=0.2.1`、`name=MCDR to Web`。
 - 依赖：`mcdreforged>=2.15.0`、`whitelist_api>=2.0.0`、`online_player_api>=1.0.0`；插件自身依赖 `websockets`。**若部署环境只有 WhitelistAPI 1.4.0，MCDR 会以“依赖不满足”卸载本插件**（本地联调时可用 1.4.0 手工放宽已安装产物的依赖声明，但不建议用于生产）。
 - 事件：仅 `on_load` / `on_unload`（在线玩家与服务器事件由 `online_player_api` 负责维护）。
 - 命令：`!!mcdr2web ping`（测试后端 WS 连通）、`!!mcdr2web status`（显示连接状态）。

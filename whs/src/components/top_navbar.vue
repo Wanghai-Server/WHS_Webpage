@@ -440,18 +440,23 @@ onUnmounted(() => {
         :title="t('message.title')"
         @click="openMessages"
       >
-        <Mail :size="17" />
+        <Mail :size="20" />
         <span
           v-if="unreadCount > 0 && !showMessages && !activeMessage"
           class="message-badge"
         >{{ unreadCount > 99 ? '99+' : unreadCount }}</span>
       </button>
-      <RouterLink :to="userLink" class="login-mobile">
+      <RouterLink
+        :to="userLink"
+        class="login-mobile"
+        :aria-label="t('nav.login')"
+        :title="t('nav.login')"
+      >
         <template v-if="isLoggedIn">
           <img v-if="avatarSrc" :src="avatarSrc" class="avatar-img" alt="avatar" />
           <User v-else :size="20" />
         </template>
-        <template v-else>{{ t('nav.login') }}</template>
+        <User v-else :size="20" />
       </RouterLink>
     </div>
 
@@ -829,10 +834,18 @@ onUnmounted(() => {
 .login-mobile {
   display: none;
   align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
   gap: 6px;
+  box-sizing: border-box;
+  min-width: 44px;
+  height: 44px;
+  min-height: 44px;
+  padding: 0;
   color: var(--links-color);
   text-decoration: none;
   font-size: 16px;
+  line-height: 1;
   white-space: nowrap;
   transition: color 0.2s ease;
 }
@@ -900,6 +913,7 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: 0 0 auto;
   width: 40px;
   height: 40px;
   padding: 0;
@@ -907,6 +921,7 @@ onUnmounted(() => {
   border-radius: 999px;
   background: transparent;
   color: var(--links-color);
+  line-height: 0;
   cursor: pointer;
   transition: color 0.2s ease, background-color 0.2s ease;
 }
@@ -1037,9 +1052,9 @@ onUnmounted(() => {
     padding: 0 16px;
   }
 
-  /* 手机端保持原有收缩宽度（桌面端收缩为屏幕 70%） */
+  /* 手机端保持与顶部一致，不收缩；否则右侧操作区会把 LOGO 挤偏 */
   .navbar.scrolled {
-    width: min(720px, 72%);
+    width: 90%;
   }
 
   .menu-toggle {
@@ -1102,6 +1117,45 @@ onUnmounted(() => {
   .ai-fab.attached {
     top: calc(100vh - 72px);
     left: 24px;
+  }
+}
+
+/* 窄屏：缩紧右侧操作区，左右两侧等宽后 LOGO 才能保持在视口中心 */
+@media (max-width: 399px) {
+  .mobile-actions {
+    gap: 2px;
+  }
+
+  .search-mobile,
+  .message-mobile {
+    width: 42px;
+    height: 42px;
+    min-width: 42px;
+    min-height: 42px;
+  }
+
+  .login-mobile {
+    min-width: 42px;
+    min-height: 42px;
+    height: 42px;
+    padding: 0;
+  }
+}
+
+@media (max-width: 359px) {
+  .search-mobile,
+  .message-mobile {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+  }
+
+  .login-mobile {
+    min-width: 36px;
+    min-height: 36px;
+    height: 36px;
+    padding: 0;
   }
 }
 </style>
