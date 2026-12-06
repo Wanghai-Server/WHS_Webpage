@@ -9,7 +9,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, RouterLink } from 'vue-router'
-import { Bot, Send, Square, ChevronDown, User, X, Maximize2, MoreVertical } from 'lucide-vue-next'
+import { Bot, Send, Square, ChevronDown, User, X, Maximize2, MoreVertical, History } from 'lucide-vue-next'
 import MarkdownView from '../markdown_view.vue'
 import McAccountPicker from '../mc_account_picker.vue'
 import { preferredPlayer, rememberPlayer } from '../../composables/useProjectPlayer'
@@ -17,6 +17,7 @@ import { useAuth } from '../../composables/useAuth'
 import { loginLocation } from '../../composables/loginRedirect'
 import {
   AiApiError,
+  fetchAiSession,
   cancelAiChat,
   fetchAiAccounts,
   fetchAiStatus,
@@ -47,14 +48,37 @@ const inputRef = ref(null)
 const activeChatId = ref('')
 const settingsOpen = ref(false)
 const settingsRef = ref(null)
+const historyRounds = ref([])
+const historySummary = ref(null)
+const sessionLoading = ref(false)
+const visibleRoundStart = ref(0)
+const drawerOpen = ref(false)
 let controller = null
 let statusTimer = null
+let sessionSeq = 0
 
 const isLoggedIn = computed(() => !!authState.token)
 const permission = computed(() => authState.user?.permission ?? 0)
-const canUse = computed(() => isLoggedIn.value && permission.value >= 2)
+// 会话历史加载期间暂时禁用发送，避免历史快照与新消息重复
+const canUse = computed(() => isLoggedIn.value && permission.value >= 2 && !sessionLoading.value)
 const aiReady = computed(() => status.value?.available === true)
 const loginTo = computed(() => loginLocation(route))
+
+const visibleRounds = computed(() => historyRounds.value.slice(visibleRoundStart.value))
+// 历史轮次（当前显示的部分）+ 本次打开后新产生的消息
+const displayMessages = computed(() => {
+  const output = []
+  for (const round of visibleRounds.value) {
+    for (const message of round.messages || []) {
+      output.push({ ...message, roundIndex: round.index })
+    }
+  }
+  output.push(...messages.value)
+  return output
+})
+// 左侧抽屉按最新轮次在前展示（预览已由后端截断）
+const drawerRounds = computed(() => [...historyRounds.value].reverse())
+const hasOlderRounds = computed(() => visibleRoundStart.value > 0)
 
 const statusText = computed(() => {
   if (!status.value) return t('pages.ai.statusChecking')
@@ -131,6 +155,40 @@ async function loadAccounts() {
   }
 }
 
+async function loadSession() {
+  const seq = ++sessionSeq
+  historyRounds.value = []
+  historySummary.value = null
+  visibleRoundStart.value = 0
+  if (!authState.token || !account.value || permission.value < 2) {
+    // 取消/失效时也要清掉加载态，避免旧请求的 finally 被 seq 丢弃后卡在禁用状态
+    sessionLoading.value = false
+    return
+  }
+  sessionLoading.value = true
+  try {
+    const data = await fetchAiSession(authState.token, account.value)
+    if (seq !== sessionSeq) return
+    if (data && data.available) {
+      historyRounds.value = Array.isArray(data.rounds) ? data.rounds : []
+      historySummary.value = data.summary || null
+      // 默认只显示最近 3 轮，其余通过「加载更多」/左侧抽屉查看
+      visibleRoundStart.value = Math.max(0, historyRounds.value.length - 3)
+    }
+  } catch (e) {
+    if (seq === sessionSeq) {
+      historyRounds.value = []
+      historySummary.value = null
+      visibleRoundStart.value = 0
+    }
+  } finally {
+    if (seq === sessionSeq) {
+      sessionLoading.value = false
+      if (historyRounds.value.length) scrollToBottom()
+    }
+  }
+}
+
 onMounted(() => {
   refreshStatus()
   loadAccounts()
@@ -143,14 +201,48 @@ function closeSettingsOnOutside(event) {
   settingsOpen.value = false
 }
 
-// 与工程管理保持一致：切换账号后写入本地记忆
+// 与工程管理保持一致：切换账号后写入本地记忆，并重新加载该账号的会话
 watch(account, (name) => {
   if (name) rememberPlayer(name)
+  if (controller) {
+    controller.abort()
+    controller = null
+  }
+  activeChatId.value = ''
+  sending.value = false
+  messages.value = []
+  error.value = ''
+  drawerOpen.value = false
+  loadSession()
 })
 
 function onAccountPicked(name) {
   account.value = name
   settingsOpen.value = false
+}
+
+// 从左侧抽屉选择某一轮：加载该轮及之后的记录，并滚动定位
+function showRound(round) {
+  if (!round) return
+  const position = historyRounds.value.findIndex((item) => item.index === round.index)
+  if (position < 0) return
+  if (position < visibleRoundStart.value) visibleRoundStart.value = position
+  drawerOpen.value = false
+  nextTick(() => {
+    const el = scrollRef.value?.querySelector(`[data-round-index="${round.index}"]`)
+    el?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  })
+}
+
+// 聊天区滚动到顶部时出现的「加载更多」：每次向前补 3 轮，并保持视口位置
+function loadMoreRounds() {
+  if (visibleRoundStart.value <= 0) return
+  const el = scrollRef.value
+  const before = el ? el.scrollHeight : 0
+  visibleRoundStart.value = Math.max(0, visibleRoundStart.value - 3)
+  nextTick(() => {
+    if (el) el.scrollTop += el.scrollHeight - before
+  })
 }
 
 // peer 是后台异步连接的：未就绪时每 10 秒重查一次，连上后停止
@@ -167,6 +259,7 @@ async function refreshStatus() {
 }
 
 onBeforeUnmount(() => {
+  sessionSeq += 1
   if (statusTimer) {
     clearInterval(statusTimer)
     statusTimer = null
@@ -180,14 +273,25 @@ watch(
   (token) => {
     messages.value = []
     error.value = ''
-    if (token) loadAccounts()
-    else {
+    historyRounds.value = []
+    historySummary.value = null
+    visibleRoundStart.value = 0
+    drawerOpen.value = false
+    if (token) {
+      loadAccounts()
+      loadSession()
+    } else {
       accounts.value = []
       account.value = ''
     }
     loadStatus()
   }
 )
+
+// 权限可能在 fetchMe 后更新（例如从缓存里的低权限变为正式成员），重新加载会话
+watch(permission, () => {
+  if (authState.token && account.value) loadSession()
+})
 
 function scrollToBottom() {
   nextTick(() => {
@@ -336,6 +440,16 @@ function onKeydown(event) {
         </div>
       </div>
       <div class="ai-actions">
+        <button
+          type="button"
+          class="ai-icon-btn"
+          :aria-label="t('pages.ai.history')"
+          :title="t('pages.ai.history')"
+          :aria-expanded="drawerOpen"
+          @click.stop="drawerOpen = !drawerOpen; settingsOpen = false"
+        >
+          <History :size="18" />
+        </button>
         <div v-if="accounts.length > 0" ref="settingsRef" class="ai-settings-wrap">
           <button
             type="button"
@@ -346,19 +460,21 @@ function onKeydown(event) {
           >
             <MoreVertical :size="18" />
           </button>
-          <div v-if="settingsOpen" class="ai-settings" @click.stop>
-            <span class="ai-settings-title">{{ t('pages.ai.settings') }}</span>
-            <McAccountPicker
-              v-if="accounts.length > 1"
-              :accounts="accounts"
-              :model-value="account"
-              :show-remember="false"
-              @update:model-value="onAccountPicked"
-            />
-            <span v-else class="ai-account-name">
-              <User :size="14" />{{ account }}
-            </span>
-          </div>
+          <Transition name="dropdown">
+            <div v-if="settingsOpen" class="ai-settings" @click.stop>
+              <span class="ai-settings-title">{{ t('pages.ai.settings') }}</span>
+              <McAccountPicker
+                v-if="accounts.length > 1"
+                :accounts="accounts"
+                :model-value="account"
+                :show-remember="false"
+                @update:model-value="onAccountPicked"
+              />
+              <span v-else class="ai-account-name">
+                <User :size="14" />{{ account }}
+              </span>
+            </div>
+          </Transition>
         </div>
         <button
           v-if="mode === 'popup'"
@@ -383,6 +499,40 @@ function onKeydown(event) {
       </div>
     </header>
 
+    <!-- 左侧会话抽屉：列出当前账号的全部轮次（预览截断） -->
+    <div v-if="drawerOpen" class="ai-drawer-layer" @click.self="drawerOpen = false">
+      <aside class="ai-drawer" role="dialog" :aria-label="t('pages.ai.history')">
+        <header class="ai-drawer-head">
+          <h3>{{ t('pages.ai.history') }}</h3>
+          <button
+            type="button"
+            class="ai-icon-btn"
+            :aria-label="t('pages.ai.close')"
+            :title="t('pages.ai.close')"
+            @click="drawerOpen = false"
+          >
+            <X :size="16" />
+          </button>
+        </header>
+        <div class="ai-drawer-body">
+          <p v-if="sessionLoading" class="ai-drawer-empty">{{ t('pages.ai.sessionLoading') }}</p>
+          <p v-else-if="!historyRounds.length" class="ai-drawer-empty">{{ t('pages.ai.noHistory') }}</p>
+          <template v-else>
+            <button
+              v-for="round in drawerRounds"
+              :key="round.index"
+              type="button"
+              class="ai-drawer-item"
+              @click="showRound(round)"
+            >
+              <span class="ai-drawer-index">#{{ round.index }}</span>
+              <span class="ai-drawer-preview">{{ round.preview || '…' }}</span>
+            </button>
+          </template>
+        </div>
+      </aside>
+    </div>
+
     <!-- 未登录 / 权限不足 / 未绑定账号 -->
     <div v-if="!isLoggedIn" class="ai-gate">
       <p>{{ t('pages.ai.loginRequired') }}</p>
@@ -401,13 +551,25 @@ function onKeydown(event) {
 
     <template v-else>
       <div ref="scrollRef" class="ai-messages">
-        <p v-if="messages.length === 0" class="ai-empty">{{ t('pages.ai.empty') }}</p>
+        <button
+          v-if="hasOlderRounds"
+          type="button"
+          class="ai-load-more"
+          :disabled="sessionLoading"
+          @click="loadMoreRounds"
+        >
+          {{ t('pages.ai.loadMore') }}
+        </button>
+        <p v-if="displayMessages.length === 0" class="ai-empty">
+          {{ sessionLoading ? t('pages.ai.sessionLoading') : t('pages.ai.empty') }}
+        </p>
 
         <div
-          v-for="(msg, index) in messages"
+          v-for="(msg, index) in displayMessages"
           :key="index"
           class="ai-message"
           :class="msg.role"
+          :data-round-index="msg.roundIndex ?? null"
         >
           <template v-if="msg.role === 'user'">
             <div class="ai-bubble user-bubble">{{ msg.content }}</div>
@@ -423,7 +585,7 @@ function onKeydown(event) {
                 <pre>{{ msg.thinking }}</pre>
               </details>
 
-              <div v-if="msg.tools.length" class="ai-tools">
+              <div v-if="msg.tools && msg.tools.length" class="ai-tools">
                 <span class="ai-tools-title">{{ t('pages.ai.tools') }}</span>
                 <div v-for="tool in msg.tools" :key="tool.id || tool.name" class="ai-tool">
                   <span class="ai-tool-name">{{ tool.name }}</span>
@@ -482,6 +644,7 @@ function onKeydown(event) {
 
 <style scoped>
 .ai-chat {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -638,9 +801,13 @@ function onKeydown(event) {
   width: min(300px, calc(100vw - 48px));
   padding: 14px;
   border-radius: 14px;
-  background: var(--card-color);
-  border: 1px solid rgba(148, 163, 184, 0.22);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
+  /* 与导航栏用户菜单一致的毛玻璃背景 */
+  background: var(--navbar-bg);
+  border: 1px solid rgba(148, 163, 184, 0.15);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
+  transform-origin: top right;
 }
 
 .ai-settings-title {
@@ -649,6 +816,130 @@ function onKeydown(event) {
   font-size: 13px;
   font-weight: 700;
   color: var(--links-color);
+}
+
+/* 聊天区顶部：还有更早轮次时出现 */
+.ai-load-more {
+  align-self: center;
+  margin: 4px auto 10px;
+  padding: 6px 14px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 999px;
+  background: var(--float-bg);
+  color: var(--links-color);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+
+.ai-load-more:hover:not(:disabled) {
+  color: var(--text-color);
+  border-color: rgba(148, 163, 184, 0.4);
+}
+
+.ai-load-more:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* 左侧会话抽屉 */
+.ai-drawer-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  background: rgba(15, 23, 42, 0.28);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+}
+
+.ai-drawer {
+  display: flex;
+  flex-direction: column;
+  width: min(280px, 84%);
+  height: 100%;
+  background: var(--navbar-bg);
+  border-right: 1px solid rgba(148, 163, 184, 0.15);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow: 8px 0 32px rgba(0, 0, 0, 0.12);
+  animation: ai-drawer-in 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes ai-drawer-in {
+  from {
+    opacity: 0;
+    transform: translateX(-12px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.ai-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.15);
+}
+
+.ai-drawer-head h3 {
+  margin: 0;
+  font-size: 15px;
+  color: var(--text-color);
+}
+
+.ai-drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+}
+
+.ai-drawer-empty {
+  margin: 12px 8px;
+  font-size: 13px;
+  color: var(--links-color);
+}
+
+.ai-drawer-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-color);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ai-drawer-item:hover {
+  background: var(--float-bg);
+}
+
+.ai-drawer-index {
+  flex: none;
+  font-size: 12px;
+  color: var(--links-color);
+}
+
+.ai-drawer-preview {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
 }
 
 .ai-gate {

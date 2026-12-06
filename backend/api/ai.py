@@ -40,6 +40,10 @@ MAX_STREAM_TEXT_BYTES = 4 * 1024 * 1024
 # chat_id 由前端生成，用于把 SSE 流与取消请求绑定
 CHAT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
+# 读取会话记录：inline 上限 2 MiB（超过时只返回空历史，不阻塞聊天）
+MAX_SESSION_BYTES = 2 * 1024 * 1024
+SESSION_REQUEST_TIMEOUT = 20.0
+
 # hub 的错误文本 -> 官网错误码 / 是否可重试
 _ERROR_MAP: dict[str, tuple[str, bool]] = {
     "busy": ("ai_busy", True),
@@ -102,6 +106,146 @@ def ai_status(user: dict | None = Depends(get_current_user)):
     if user is None:
         return {"enabled": bool(full.get("enabled")), "available": bool(full.get("available"))}
     return full
+
+
+def _clean_session_text(value) -> str:
+    """会话记录中的文本字段统一成字符串。"""
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _build_session_rounds(messages) -> list[dict]:
+    """把 hub 的 transcript 消息重建成「轮次」（user 提问 + 后续 assistant 回复）。
+
+    - system / tool 消息不展示（工具执行结果不下发前端）；
+    - 同一轮里可能有多个 assistant 消息（工具调用链），按顺序保留；
+    - 每轮附带截断后的 ``preview`` 供左侧抽屉展示。
+    """
+    rounds: list[dict] = []
+    current: dict | None = None
+    for raw in messages or []:
+        if not isinstance(raw, dict):
+            continue
+        role = str(raw.get("role") or "").strip()
+        if role == "user":
+            content = _clean_session_text(raw.get("content"))
+            current = {"index": len(rounds) + 1, "user": content, "messages": []}
+            rounds.append(current)
+            current["messages"].append({"role": "user", "content": content})
+            continue
+        if role != "assistant":
+            continue
+        content = _clean_session_text(raw.get("content"))
+        thinking = _clean_session_text(raw.get("reasoning_content"))
+        tools: list[dict] = []
+        for call in raw.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            function = call.get("function") or {}
+            if not isinstance(function, dict):
+                function = {}
+            tools.append({
+                "id": _clean_session_text(call.get("id")),
+                "name": _clean_session_text(function.get("name")),
+                "arguments": _clean_session_text(function.get("arguments")),
+            })
+        if not content and not thinking and not tools:
+            continue
+        if current is None:
+            current = {"index": len(rounds) + 1, "user": "", "messages": []}
+            rounds.append(current)
+        current["messages"].append({
+            "role": "assistant",
+            "content": content,
+            "thinking": thinking,
+            "tools": tools,
+        })
+
+    for item in rounds:
+        preview = re.sub(r"\s+", " ", item.get("user") or "").strip()
+        if not preview:
+            for message in item.get("messages") or []:
+                if message.get("role") == "assistant" and message.get("content"):
+                    preview = re.sub(r"\s+", " ", message["content"]).strip()
+                    if preview:
+                        break
+        item["preview"] = preview[:64] + ("…" if len(preview) > 64 else "")
+    return rounds
+
+
+@router.get("/api/ai/sessions")
+async def ai_sessions(account: str = "", user: dict | None = Depends(get_current_user)):
+    """读取当前用户某个游戏账号的 AI 会话（hub 每账号一条，内部包含多轮对话）。
+
+    返回 ``{account, available, summary, rounds, total_rounds}``；没有历史时
+    ``available=false`` 且 ``rounds=[]``（不视为错误）。
+    """
+    if user is None:
+        return _error_response("unauthorized", 401)
+    if int(user.get("permission") or 0) < AI_MEMBER_PERMISSION:
+        return _error_response("ai_forbidden", 403)
+
+    account = str(account or "").strip()
+    names = user_player_names(user["uid"])
+    if not names:
+        return _error_response("ai_no_account", 400)
+    if not account:
+        return _error_response("ai_no_account", 400)
+    if account not in names:
+        return _error_response("ai_account_invalid", 400)
+
+    empty = {"account": account, "available": False, "summary": None, "rounds": [], "total_rounds": 0}
+    if not ai_peer.status()["available"]:
+        return _error_response("ai_unavailable", 503)
+
+    try:
+        result = await ai_peer.request(
+            "session_get",
+            {
+                "user": account,
+                "view": "transcript",
+                "inline": True,
+                "max_bytes": MAX_SESSION_BYTES,
+            },
+            timeout=SESSION_REQUEST_TIMEOUT,
+        )
+    except AiPeerError as exc:
+        if exc.code == "not_found":
+            return empty
+        if exc.code == "too_large":
+            print(f"[ai] 会话 {account!r} 超过 {MAX_SESSION_BYTES} 字节，跳过历史加载", flush=True)
+            return empty
+        code, _ = _map_error(exc.code)
+        return _error_response(code, ERROR_STATUS.get(code, 503))
+
+    if not isinstance(result, dict) or result.get("ok") is False:
+        error = str((result or {}).get("error") or "")
+        if error in ("not_found", "too_large"):
+            return empty
+        code, _ = _map_error(error)
+        return _error_response(code, ERROR_STATUS.get(code, 503))
+
+    summary_raw = result.get("summary")
+    summary = None
+    if isinstance(summary_raw, dict):
+        summary = {
+            key: summary_raw.get(key)
+            for key in ("saved_at", "model_id", "messages", "live", "restorable", "effective_model_id")
+            if key in summary_raw
+        }
+    session_raw = result.get("session")
+    messages = []
+    if isinstance(session_raw, dict) and isinstance(session_raw.get("messages"), list):
+        messages = session_raw["messages"]
+    rounds = _build_session_rounds(messages)
+    return {
+        "account": account,
+        "available": True,
+        "summary": summary,
+        "rounds": rounds,
+        "total_rounds": len(rounds),
+    }
 
 
 @router.post("/api/ai/chat")

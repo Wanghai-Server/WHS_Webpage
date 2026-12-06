@@ -241,7 +241,7 @@ WHS_Webpage/
 │   ├── ws_server.py                 # 与 MCDR 插件通信的 WS 命令服务（127.0.0.1:<ws_port>）
 │   ├── ai_peer.py                   # GamesAI hub 客户端（lifespan 常驻连接 / 请求 / 流事件 / 取消）
 │   ├── requirements.txt
-│   ├── api/                         # 路由层（按业务拆分，共 122 条路由）
+│   ├── api/                         # 路由层（按业务拆分，共 123 条路由）
 │   │   ├── __init__.py
 │   │   ├── site.py                  # 服务状态 / 站点公开配置
 │   │   ├── auth.py                  # 验证码 / 注册 / 登录 / 账号信息 / 解锁
@@ -524,7 +524,7 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 
 ---
 
-## 6. HTTP API（共 122 条）
+## 6. HTTP API（共 123 条）
 
 ### 6.1 约定
 
@@ -768,16 +768,18 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 - 错误码：`project_not_found`（404）/ `project_exists`（409）/ `project_name_invalid`、`project_player_invalid`、`project_already_claimed`、`project_not_claimed`、`project_completed`（400）/ `project_permission_denied`（403）/ `project_name_too_large`、`project_description_too_large`、`project_remark_too_large`（413）/ `project_unavailable`（503）。
 - MCDR 离线：读接口回退缓存并返回 `online:false`，写接口返回 `project_unavailable`。
 
-### 6.16 AI 助手（3 条）
+### 6.16 AI 助手（4 条）
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |------|------|------|------|
 | GET | `/api/ai/status` | 可选 | **匿名只返回 `{enabled, available}`**；登录后返回 AI 是否启用 / 已连接 / 可用及 hub 能力，不含 token |
+| GET | `/api/ai/sessions?account=` | 登录且 ≥2 | 读取当前用户指定游戏账号的 AI 会话（hub 每账号一条、内部多轮）；返回 `{account, available, summary, rounds, total_rounds}`；无历史时 `available=false`、`rounds=[]` |
 | POST | `/api/ai/chat` | 登录且 ≥ 2 | `{chat_id, account, content}`；校验账号归属与 `session_list` 历史后，以 SSE 返回 `start / thinking / delta / tool / notice / done / error`；**每 uid 每分钟最多 3 次（permission=4 不限）**，超限 429 `ai_rate_limited` |
 | POST | `/api/ai/cancel` | 登录 | `{chat_id}` 取消自己发起的一轮；只有发起者能取消 |
 
 - 账号必须是当前用户的主账号或小号，账号选择与工程管理共用 `/api/projects/accounts`。
 - 浏览器不直连 GamesAI；后端保持 `sessions: "all"`，只按所选游戏名查询，过滤后再返回前端。
+- 前端每次打开 AI 悬浮窗 / AI 页都会加载当前账号的会话：默认显示最近 3 轮，滚动到顶部可「加载更多」，左侧抽屉列出全部轮次（预览截断），切换账号时自动刷新。
 - 工具调用只返回名称与参数，不返回执行结果；hub 错误文本由后端映射成官网错误码，**未知错误只返回固定文案**（原始错误仅进服务端日志）。
 - SSE 单轮上限：最长 10 分钟、累计文本 4 MiB；超限发 `error` + `done` 并通知 hub 取消；事件队列有界（256）。
 - 响应头带 `Cache-Control: private, no-store` 与 `Vary: Authorization`。
