@@ -1,10 +1,11 @@
-"""用户认证路由：验证码 / 注册 / 登录 / 当前用户 / 解锁 / 保存资料。"""
+"""用户认证路由：验证码 / 注册 / 登录 / 登出 / 当前用户 / 解锁 / 保存资料。"""
 import re
 import secrets
 import time
 from datetime import date
 
-from fastapi import APIRouter, Body, Depends
+from fastapi import APIRouter, Body, Depends, Request, Response
+from fastapi.responses import JSONResponse
 
 from data.main.database.user_database import UserNotFoundError
 
@@ -27,19 +28,30 @@ from main import (
     _find_by_identifier,
     _hash_password,
     _last_send_time,
+    _password_needs_rehash,
     _public_user,
     _record_failure,
     _send_email,
     _verify_hcaptcha,
     _verify_password,
+    bump_token_version,
     check_user_active,
-    create_token,
+    clear_auth_cookies,
+    can_manage_user,
     get_current_user,
+    login_account_limiter,
+    login_ip_limiter,
+    register_email_limiter,
+    set_auth_cookies,
     user_db,
     user_info_db,
 )
+from security import client_ip
 
 router = APIRouter()
+
+# 昵称长度上限（M-12）
+FULLNAME_MAX_LENGTH = 64
 
 
 @router.post("/api/user/send_code")
@@ -121,11 +133,21 @@ def suggest_username(payload: dict = Body(...)):
 
 
 @router.post("/api/user/register/email")
-async def verify_register_email(payload: dict = Body(...)):
+async def verify_register_email(payload: dict = Body(...), request: Request = None):
     """注册第一步：校验邮箱验证码，通过后在内存暂存一次性注册凭证（不写数据库）。
 
-    验证码错误累计 5 次后锁定该邮箱 1 小时（发送与校验都会拒绝）。
+    验证码错误累计 5 次后锁定该邮箱 1 小时（发送与校验都会拒绝）；
+    接口按 IP 限流并要求人机验证，防止被匿名刷（M-10）。
     """
+    if request is not None:
+        ip = client_ip(request)
+        if not register_email_limiter.allow(f"register:{ip}"):
+            return _error_response("register_rate_limited", 429)
+
+    hcaptcha_response = payload.get("hcaptcha_response") or ""
+    if not await _verify_hcaptcha(hcaptcha_response):
+        return _error_response("captcha_invalid", 400)
+
     email = (payload.get("email") or "").strip()
     code = (payload.get("code") or "").strip()
 
@@ -162,11 +184,12 @@ async def verify_register_email(payload: dict = Body(...)):
 
 
 @router.post("/api/user/register")
-async def register(payload: dict = Body(...)):
+async def register(payload: dict = Body(...), request: Request = None):
     """注册第二步：用第一步签发的凭证 + username + password 创建账号。
 
     email 取自凭证（第一步已校验验证码）；创建成功才消费凭证，
     用户名冲突等失败时凭证保留，便于前端「推荐用户名」后重试。
+    成功后直接下发 HttpOnly 会话 Cookie（浏览器无需保存 token）。
     """
     ticket = (payload.get("ticket") or "").strip()
     username = (payload.get("username") or "").strip()
@@ -187,16 +210,30 @@ async def register(payload: dict = Body(...)):
     uid = user_db.create_user(username, email, "", _hash_password(password))
     user_info_db.set_user_info(uid)  # 预建一行扩展信息（性别/生日默认为空）
     REGISTER_TICKETS.pop(ticket, None)
-    return {"uid": uid, "token": create_token(uid)}
+    created = user_db.get_user(uid=uid) or {"uid": uid, "username": username}
+    body = {"uid": uid, "user": _public_user(created)}
+    json_response = JSONResponse(content=body)
+    set_auth_cookies(json_response, created, request)
+    return json_response
 
 
 @router.post("/api/user/login")
-async def login(payload: dict = Body(...)):
+async def login(payload: dict = Body(...), request: Request = None):
     """登录：账密模式（identifier + password）或邮箱验证码模式（email + code）。
-    仅账密模式（不填邮箱验证码）在提交时校验人机验证；验证码模式发码时已验过，不重复验证。"""
+
+    - 账密模式不要求人机验证（发码时才需要）；连续失败按账号/IP 限流；
+    - 登录成功下发 HttpOnly 会话 Cookie；旧格式密码哈希会透明升级为 scrypt；
+    - 用户不存在与密码错误统一返回 401 invalid_credentials（防账号枚举）。
+    """
     identifier = (payload.get("identifier") or "").strip()
     password = payload.get("password")
     code = payload.get("code")
+
+    ip = client_ip(request) if request is not None else "unknown"
+    if not login_ip_limiter.allow(f"login-ip:{ip}"):
+        return _error_response("login_rate_limited", 429)
+    if identifier and not login_account_limiter.allow(f"login-acct:{identifier.lower()}"):
+        return _error_response("login_rate_limited", 429)
 
     if code is not None:
         # 邮箱验证码模式
@@ -204,33 +241,44 @@ async def login(payload: dict = Body(...)):
             return _error_response("email_invalid", 400)
         user = user_db.get_user(email=identifier)
         if user is None:
-            return _error_response("user_not_found", 404)
+            return _error_response("invalid_credentials", 401)
         err = check_user_active(user)
         if err:
             return _error_response(err, ERROR_STATUS.get(err, 403))
         rec = VERIFY_CODES.get(identifier)
         if not rec or rec["exp"] < time.time() or rec["code"] != code:
             if _record_failure(user["uid"], "code"):
-                return _error_response("account_locked", 403)
+                return _error_response("login_rate_limited", 429)
             return _error_response("code_invalid", 400)
         VERIFY_CODES.pop(identifier, None)
     elif password is not None:
-        # 账密模式：email / UID / username（不填验证码；人机验证仅在获取验证码时需要）
+        # 账密模式：email / UID / username
         user = _find_by_identifier(identifier)
-        if user is None:
-            return _error_response("user_not_found", 404)
-        err = check_user_active(user)
-        if err:
-            return _error_response(err, ERROR_STATUS.get(err, 403))
-        if not _verify_password(user["password"], password):
-            if _record_failure(user["uid"], "password"):
-                return _error_response("account_locked", 403)
+        if user is None or not _verify_password(user["password"], password):
+            if user is not None and _record_failure(user["uid"], "password"):
+                return _error_response("login_rate_limited", 429)
             return _error_response("invalid_credentials", 401)
+        # 旧格式哈希：登录成功后透明升级为 scrypt（M-4）
+        if _password_needs_rehash(user["password"]):
+            user_db.update_user(user["uid"], password=_hash_password(password))
+            user = user_db.get_user(uid=user["uid"]) or user
     else:
         return _error_response("invalid_credentials", 401)
 
     _clear_failures(user["uid"])
-    return {"token": create_token(user["uid"]), "user": _public_user(user)}
+    body = {"user": _public_user(user)}
+    json_response = JSONResponse(content=body)
+    set_auth_cookies(json_response, user, request)
+    return json_response
+
+
+@router.post("/api/user/logout")
+def logout(response: Response, user: dict | None = Depends(get_current_user)):
+    """登出：递增会话版本（所有旧令牌立即失效）并清除 Cookie。"""
+    if user is not None:
+        bump_token_version(int(user["uid"]))
+    clear_auth_cookies(response)
+    return {"success": True}
 
 
 @router.get("/api/user/me")
@@ -258,12 +306,25 @@ def unlock_user(uid: int, user: dict | None = Depends(get_current_user)):
     return {"success": True}
 
 
+def _can_manage(actor: dict, target_uid: int) -> bool:
+    """本人，或操作者权限严格高于目标用户（M-14 / C-2）。"""
+    return can_manage_user(actor, target_uid)
+
+
 @router.post("/api/user/{uid}/info")
-def save_user_info(uid: int, payload: dict = Body(...), user: dict | None = Depends(get_current_user)):
-    """保存用户完整信息（fullname + 性别 + 生日）；需本人或管理员。"""
+def save_user_info(
+    uid: int,
+    payload: dict = Body(...),
+    user: dict | None = Depends(get_current_user),
+):
+    """保存用户信息（fullname + 性别 + 生日）；需本人或「权限更高」的管理员。
+
+    注意：``username`` / ``player_name`` 不再由本接口修改（H-8）——玩家名只能通过
+    考试流程绑定并由管理员复核，用户名注册后固定。
+    """
     if user is None:
         return _error_response("unauthorized", 401)
-    if user["uid"] != uid and (user.get("permission") or 0) < 3:
+    if not _can_manage(user, uid):
         return _error_response("permission_denied", 403)
     if user_db.get_user(uid=uid) is None:
         raise UserNotFoundError(f"uid={uid} 的用户不存在")
@@ -313,24 +374,12 @@ def save_user_info(uid: int, payload: dict = Body(...), user: dict | None = Depe
             if birthday > today:
                 return _error_response("birthday_invalid", 400)
 
-    username = payload.get("username")
-    if username is not None:
-        username = str(username).strip()
-        if not USERNAME_RE.fullmatch(username):
-            return _error_response("username_invalid", 400)
-        user_db.set_username(uid, username)
-
     fullname = payload.get("fullname")
     if fullname is not None:
-        user_db.update_user(uid, fullname=str(fullname).strip())
-
-    player_name = payload.get("player_name")
-    if player_name is not None:
-        player_name = str(player_name).strip()
-        if player_name:
-            if not MC_NAME_RE.fullmatch(player_name):
-                return _error_response("player_name_invalid", 400)
-            user_info_db.set_player_name(uid, player_name)
+        fullname = str(fullname).strip()
+        if len(fullname) > FULLNAME_MAX_LENGTH:
+            return _error_response("invalid_parameter", 422)
+        user_db.update_user(uid, fullname=fullname)
 
     user_info_db.set_user_info(
         uid,

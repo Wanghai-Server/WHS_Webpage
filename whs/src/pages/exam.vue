@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { FileText, TriangleAlert } from 'lucide-vue-next'
@@ -30,11 +30,21 @@ const MC_NAME_RE = /^[a-zA-Z0-9_]{3,16}$/
 const showDocViewer = ref(false)
 
 // 个人信息
-const profile = ref({ player_name: '', is_premium: '', attempts: 0, passed: false, can_answer: true })
+const profile = ref({
+  player_name: '',
+  is_premium: '',
+  attempts: 0,
+  passed: false,
+  can_answer: true,
+  submitted: false,
+  verify_status: '',
+  verify_note: '',
+})
 const playerName = ref('')
 // 正版状态：'premium'（正版）/ 'offline'（离线），必选，望海不强制要求正版
 const premium = ref('')
-let profileTimer = null
+// 保存个人信息 / 触发账号复核中（H-9：点「开始答题」时才保存与验证）
+const profileSaving = ref(false)
 
 // 重审申请（防连点）：本答卷周期内只允许申请一次；重做（新答卷周期）后重置
 const reviewRequested = ref(false)
@@ -72,7 +82,6 @@ function onPlayerNameInput(event) {
   if (el.value !== cleaned) el.value = cleaned
   playerName.value = cleaned
   playerNameTouched.value = true
-  scheduleProfileSave()
 }
 
 function localMessage(data) {
@@ -132,8 +141,11 @@ async function fetchAll() {
     if (examConfig.value && questionIds.value.length) {
       currentId.value = Number(route.query.question) || questionIds.value[0]
     }
-    // 已通过 / 次数用完 -> 直接完成页；否则先看试卷说明
-    if (profile.value.passed || (!profile.value.can_answer && profile.value.attempts >= 2)) {
+    // 复核状态优先：等待 / 被拒绝时显示复核提示，不允许进入答题
+    if (profile.value.verify_status === 'pending' || profile.value.verify_status === 'rejected') {
+      stage.value = 'verify'
+    } else if (profile.value.passed || profile.value.submitted || profile.value.attempts >= 2) {
+      // 已通过 / 当前答卷已交卷 / 次数用完 -> 完成页；重做后 submitted=0 可继续答题
       stage.value = 'done'
     } else {
       stage.value = 'notice'
@@ -143,32 +155,40 @@ async function fetchAll() {
   }
 }
 
-// 个人信息实时保存（防抖）；返回是否保存成功（失败时已弹错误提示）
-function scheduleProfileSave() {
-  if (profileTimer) clearTimeout(profileTimer)
-  // 资料不完整/玩家名不合规时不发请求（避免输入过程中反复弹错），开始答题时会再次校验并保存
-  if (!playerNameValid.value || premium.value === '') return
-  profileTimer = setTimeout(saveProfile, 500)
-}
-
+// 保存个人信息并触发玩家名归属复核；返回后端响应（失败返回 null）。
+// 只在点「开始答题」时调用，避免 premium 校验（Mojang 查询）被输入防抖反复触发。
 async function saveProfile() {
-  const res = await fetch('/api/exam/profile', {
-    method: 'POST',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({
+  if (profileSaving.value) return null
+  profileSaving.value = true
+  try {
+    const res = await fetch('/api/exam/profile', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        player_name: playerName.value.trim(),
+        is_premium: premium.value,
+      }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      showTip('error', localMessage(data))
+      return null
+    }
+    profile.value = {
+      ...profile.value,
       player_name: playerName.value.trim(),
       is_premium: premium.value,
-    }),
-  })
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}))
-    showTip('error', localMessage(data))
-    return false
+      verify_status: data.verify_status || '',
+      verify_note: data.verify_note || '',
+    }
+    return data
+  } finally {
+    profileSaving.value = false
   }
-  return true
 }
 
 async function startAnswer() {
+  if (profileSaving.value) return
   playerNameTouched.value = true
   if (!playerNameValid.value) {
     showTip('warning', t('exam.playerNameRule'))
@@ -178,10 +198,18 @@ async function startAnswer() {
     showTip('warning', t('exam.profileRequired'))
     return
   }
-  // 开始答题前校验：player_name 不得与其它用户重复（后端查重，失败时已提示）
-  clearTimeout(profileTimer)
-  const ok = await saveProfile()
-  if (!ok) return
+  // 开始答题前保存资料并做归属复核（player_name 全局查重也在后端完成）
+  const data = await saveProfile()
+  if (!data) return
+  if (data.verify_status === 'pending') {
+    stage.value = 'verify'
+    showTip('info', t('exam.verifySubmitted'))
+    return
+  }
+  if (data.verify_status === 'rejected') {
+    stage.value = 'verify'
+    return
+  }
   stage.value = 'answering'
 }
 
@@ -228,11 +256,20 @@ async function finishExam() {
       profile.value.attempts = data.attempts
       profile.value.passed = data.passed
       profile.value.can_answer = data.can_answer
+      profile.value.submitted = true
+      // 交卷进入新的答卷周期：后端已重置重审标记
+      reviewRequested.value = false
       stage.value = 'done'
+      // 交卷后才从进度接口取回每题得分（H-1：交卷前不展示分数）
+      await fetchProgress()
       // 交卷（及格后权限升级为 player=2）：刷新公共用户数据，
       // 使首页等处的"正式成员"判断立即生效
       fetchMe()
     } else {
+      if (data.code === 'exam_verify_pending' || data.code === 'exam_verify_rejected') {
+        profile.value.verify_status = data.code === 'exam_verify_pending' ? 'pending' : 'rejected'
+        stage.value = 'verify'
+      }
       showTip('error', localMessage(data))
     }
   } finally {
@@ -255,7 +292,8 @@ async function retake() {
     if (res.ok) {
       answers.value = {}
       attachments.value = {}
-      reviewRequested.value = false // 新答卷周期：允许再申请一次重审
+      profile.value.submitted = false
+      reviewRequested.value = false
       await fetchProgress()
       currentId.value = questionIds.value[0]
       router.replace('/joinus/exam?question=' + questionIds.value[0])
@@ -328,13 +366,6 @@ watch(
 )
 
 onMounted(fetchAll)
-
-onUnmounted(() => {
-  if (profileTimer) {
-    clearTimeout(profileTimer)
-    profileTimer = null
-  }
-})
 </script>
 
 <template>
@@ -402,18 +433,41 @@ onUnmounted(() => {
           <label class="label">{{ t('exam.premiumLabel') }}</label>
           <div class="premium-options">
             <label class="premium-option">
-              <input v-model="premium" type="radio" value="premium" @change="scheduleProfileSave" />
+              <input v-model="premium" type="radio" value="premium" />
               <span>{{ t('exam.premiumYes') }}</span>
             </label>
             <label class="premium-option">
-              <input v-model="premium" type="radio" value="offline" @change="scheduleProfileSave" />
+              <input v-model="premium" type="radio" value="offline" />
               <span>{{ t('exam.premiumNo') }}</span>
             </label>
           </div>
           <p class="field-hint">{{ t('exam.premiumHint') }}</p>
         </div>
-        <button type="button" class="start-btn" :disabled="!profileComplete" @click="startAnswer">
-          {{ t('exam.startAnswer') }}
+        <p v-if="profile.verify_status === 'rejected' && profile.verify_note" class="verify-note">
+          {{ profile.verify_note }}
+        </p>
+        <button type="button" class="start-btn" :disabled="!profileComplete || profileSaving" @click="startAnswer">
+          <span v-if="profileSaving" class="spinner"></span>
+          {{ profileSaving ? t('exam.profileVerifying') : t('exam.startAnswer') }}
+        </button>
+      </section>
+    </template>
+
+    <!-- 游戏账号复核：等待管理员 / 被拒绝（H-9） -->
+    <template v-else-if="stage === 'verify'">
+      <section class="exam-card load-in verify-card">
+        <h1 class="exam-title">{{ t('exam.verifyTitle') }}</h1>
+        <div class="verify-state" :class="profile.verify_status">
+          <p class="verify-message">
+            {{ profile.verify_status === 'rejected' ? t('exam.verifyRejected') : t('exam.verifyPending') }}
+          </p>
+          <p v-if="profile.player_name" class="verify-player">
+            {{ t('exam.playerName') }}：{{ profile.player_name }}
+          </p>
+          <p v-if="profile.verify_note" class="verify-note">{{ profile.verify_note }}</p>
+        </div>
+        <button type="button" class="start-btn" @click="stage = 'profile'">
+          {{ t('exam.verifyEdit') }}
         </button>
       </section>
     </template>
@@ -428,6 +482,7 @@ onUnmounted(() => {
         :model-value="currentAnswer"
         :attachment="attachments[currentId] || []"
         :mode="'answer'"
+        :locked="!!progress?.answered?.[currentId]"
         @update:model-value="(v) => { answers[currentId] = v }"
         @saved="onAnswerSaved"
       />
@@ -457,7 +512,7 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <div class="answer-hint">{{ t('exam.autoSaveHint') }}</div>
+      <div class="answer-hint">{{ t('exam.answerLockHint') }}</div>
     </template>
 
     <!-- 完成 -->
@@ -531,6 +586,42 @@ onUnmounted(() => {
   font-weight: 700;
   color: var(--text-color);
   text-align: center;
+}
+
+/* 账号复核状态（H-9） */
+.verify-state {
+  padding: 16px 18px;
+  border-radius: 14px;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.08);
+  margin-bottom: 18px;
+}
+
+.verify-state.rejected {
+  border-color: rgba(229, 72, 77, 0.35);
+  background: rgba(229, 72, 77, 0.08);
+}
+
+.verify-message {
+  margin: 0 0 8px;
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--text-color);
+}
+
+.verify-player {
+  margin: 0;
+  font-size: 14px;
+  color: var(--links-color);
+}
+
+.verify-note {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--links-color);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 /* 试卷说明（Markdown 渲染） */

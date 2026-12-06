@@ -82,9 +82,9 @@ def _verify(value: str) -> bool:
     return hmac.compare_digest(given, expect)
 
 
-def _member(authorization: str):
+def _member(request: Request, authorization: str):
     """返回 (user, None) 或 (None, 错误响应)。"""
-    user = get_current_user(authorization)
+    user = get_current_user(request, authorization)
     if user is None:
         return None, _error_response("unauthorized", 401)
     if int(user.get("permission") or 0) < _MEMBER_PERMISSION:
@@ -136,9 +136,9 @@ def _map_meta(cfg: dict, mid: str) -> dict | None:
 
 
 @router.get("/api/map/config")
-def map_config(response: Response, authorization: str = Header(None)):
+def map_config(request: Request, response: Response, authorization: str = Header(None)):
     """下发入口配置，并写入短期 HttpOnly Cookie。"""
-    user, err = _member(authorization)
+    user, err = _member(request, authorization)
     if err:
         return err
 
@@ -184,9 +184,9 @@ def map_auth(request: Request):
 
 
 @router.get("/api/map/players")
-def map_players(map_id: str = "", authorization: str = Header(None)):
+def map_players(request: Request, map_id: str = "", authorization: str = Header(None)):
     """当前世界的在线玩家数量（页头展示用）。"""
-    _, err = _member(authorization)
+    _, err = _member(request, authorization)
     if err:
         return err
 

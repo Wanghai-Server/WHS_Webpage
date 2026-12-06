@@ -12,11 +12,14 @@
    等待 lifespan 完成（连接全部数据库 + 启动 MCDR WS 命令服务）；
 4. HTTP 接口：GET /、/api/whs、/api/user/me（401）、/api/wiki/pages、
    /api/wiki/search、未知路由（404）、错误方法（405）、工程接口（离线列表 /
-   未登录 401）；
-5. MCDR WS 命令服务：ping → pong、未知指令 → success=false；
+   未登录 401）；匿名 /api/ai/status 只暴露公开状态；错误账密仍返回 401；
+   /docs、/redoc 与 /openapi.json 默认关闭（404）；
+5. MCDR WS 命令服务：先发 hello token 握手并校验 hello_ack，再测 ping → pong、
+   未知指令 → success=false；错误 token 以 4401 关闭；
 6. 优雅关闭后检查日志：无 Traceback，且包含启动完成标记。
 
-副作用：临时改写 data/config.json 的 ws_port 以避开固定端口（结束时恢复原内容）；
+副作用：临时改写 data/config.json（随机 ws_port，并写入随机 token_secret /
+ws_token 以满足启动与 WS 鉴权要求；结束时恢复原内容）；
 启动过程会在 data/ 下生成配置文件与 SQLite 数据库（均被 .gitignore 忽略）。
 """
 
@@ -24,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -122,10 +126,14 @@ def free_port() -> int:
 
 
 def prepare_config():
-    """临时写入 config.json：ws_port 用随机端口，避免与本机/CI 其他进程冲突。
+    """临时写入 config.json：随机 ws_port，并注入一次性的 token_secret / ws_token。
+
+    后端启动时会校验 ``token_secret``（至少 32 字符），MCDR WS 命令服务也要求
+    配置 ``ws_token`` 后才监听，因此这里必须为两者写入随机值；原文件内容在
+    脚本结束时恢复。
 
     :return: (config.json 原始内容或 None, whs_config.json 原始内容或 None,
-              http_port, ws_port)
+              http_port, ws_port, ws_token)
     """
     from data import read_config
 
@@ -141,12 +149,17 @@ def prepare_config():
         config = {}
     http_port = free_port()
     ws_port = free_port()
+    # 随机 token_secret（64 位 hex）满足「至少 32 字符」的启动校验；
+    # ws_token 用于 hello 握手（urlsafe 32 字节 ≈ 43 字符）。
+    ws_token = secrets.token_urlsafe(32)
     config["ws_port"] = ws_port
+    config["token_secret"] = secrets.token_hex(32)
+    config["ws_token"] = ws_token
     config_path.write_text(
         json.dumps(config, ensure_ascii=False, indent=4) + "\n", encoding="utf-8"
     )
-    ok(f"config.json 就绪（HTTP 端口 {http_port}，MCDR WS 端口 {ws_port}）")
-    return original, whs_original, http_port, ws_port
+    ok(f"config.json 就绪（HTTP 端口 {http_port}，MCDR WS 端口 {ws_port}，已注入随机 token）")
+    return original, whs_original, http_port, ws_port, ws_token
 
 
 def restore_config(original, whs_original) -> None:
@@ -176,6 +189,8 @@ def start_server(http_port: int):
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    # 文档接口默认关闭：即使开发者本机设置了 WHS_ENABLE_DOCS=1，冒烟也要验证默认状态。
+    env.pop("WHS_ENABLE_DOCS", None)
     stdout_file = open(stdout_path, "w", encoding="utf-8")
     stderr_file = open(stderr_path, "w", encoding="utf-8")
     proc = subprocess.Popen(
@@ -415,36 +430,119 @@ def check_http(base_url: str) -> None:
     )
 
 
-def check_ws(ws_port: int) -> None:
+def check_security_boundaries(base_url: str) -> None:
+    """匿名可见性边界：登录态接口、AI 状态、API 文档。"""
+    section("匿名接口边界（登录 / AI / 文档）")
+
+    # 错误账密仍然返回 401（改用 Cookie 会话后不能把登录失败变成 200）。
+    status, body = http_request(
+        "POST",
+        base_url + "/api/user/login",
+        payload={"identifier": "ci_no_such_user", "password": "0" * 64},
+    )
+    check(
+        status == 401
+        and isinstance(body, dict)
+        and body.get("code") == "invalid_credentials",
+        "错误账密 POST /api/user/login 仍返回 401 + code=invalid_credentials",
+    )
+
+    # 登录态接口在无会话（无 Cookie / 无 Bearer）时仍必须 401。
+    for path, label in (
+        ("/api/message/unread_count", "消息未读数"),
+        ("/api/admin/users", "管理员用户列表"),
+    ):
+        status, body = http_request("GET", base_url + path)
+        check(
+            status == 401 and isinstance(body, dict) and body.get("code") == "unauthorized",
+            f"未登录 GET {path}（{label}）仍返回 401 + code=unauthorized",
+        )
+
+    # AI 状态匿名可读，但只应暴露 enabled / available，不能带 token / hub 等部署信息。
+    status, body = http_request("GET", base_url + "/api/ai/status")
+    check(
+        status == 200
+        and isinstance(body, dict)
+        and set(body) == {"enabled", "available"}
+        and isinstance(body.get("enabled"), bool)
+        and isinstance(body.get("available"), bool),
+        "匿名 GET /api/ai/status 仅返回 enabled / available 布尔值（不含部署信息）",
+    )
+
+    # 生产默认关闭 /docs、/redoc、/openapi.json。
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        status, body = http_request("GET", base_url + path)
+        check(
+            status == 404 and isinstance(body, dict) and body.get("code") == "not_found",
+            f"默认关闭文档：GET {path} 返回 404 + code=not_found",
+        )
+
+
+def check_ws(ws_port: int, ws_token: str) -> None:
     section("MCDR WS 命令服务")
+    from websockets.exceptions import ConnectionClosed
     from websockets.sync.client import connect
 
     uri = f"ws://127.0.0.1:{ws_port}"
+
+    # 1. 错误 token：服务端应立即以 4401 关闭连接。
+    close_code = None
+    try:
+        with connect(uri, open_timeout=10) as ws:
+            ws.send(json.dumps({"type": "hello", "token": "ci-wrong-token"}))
+            try:
+                ws.recv(timeout=10)
+            except ConnectionClosed as exc:
+                close_code = exc.code
+    except Exception as exc:  # noqa: BLE001 - 连接/收发失败都视为 CI 失败
+        fail(f"WS 错误 token 检查失败（{uri}）：{type(exc).__name__}: {exc}")
+        return
+    check(close_code == 4401, "WS 错误 token 握手被拒绝（关闭码 4401）")
+
+    # 2. 未先 hello 就发指令：同样必须按鉴权失败关闭。
+    close_code = None
     try:
         with connect(uri, open_timeout=10) as ws:
             ws.send(json.dumps({"request_id": "ci-ping", "command": "ping"}))
-            payload = json.loads(ws.recv(timeout=10))
-    except Exception as exc:  # noqa: BLE001 - 连接/收发失败都视为 CI 失败
-        fail(f"连接 WS 服务失败（{uri}）：{type(exc).__name__}: {exc}")
+            try:
+                ws.recv(timeout=10)
+            except ConnectionClosed as exc:
+                close_code = exc.code
+    except Exception as exc:  # noqa: BLE001
+        fail(f"WS 首帧校验失败（{uri}）：{type(exc).__name__}: {exc}")
         return
-    check(
-        payload.get("request_id") == "ci-ping"
-        and payload.get("success") is True
-        and payload.get("data") == "pong",
-        "WS ping → success=true / data=pong",
-    )
+    check(close_code == 4401, "WS 首帧不是 hello 时被拒绝（关闭码 4401）")
 
+    # 3. 正常握手：hello → hello_ack，随后 ping / 未知指令。
     try:
         with connect(uri, open_timeout=10) as ws:
+            ws.send(json.dumps({"type": "hello", "token": ws_token}))
+            ack = json.loads(ws.recv(timeout=10))
+            check(
+                isinstance(ack, dict)
+                and ack.get("type") == "hello_ack"
+                and ack.get("ok") is True,
+                "WS hello 握手返回 hello_ack / ok=true",
+            )
+
+            ws.send(json.dumps({"request_id": "ci-ping", "command": "ping"}))
+            payload = json.loads(ws.recv(timeout=10))
+            check(
+                payload.get("request_id") == "ci-ping"
+                and payload.get("success") is True
+                and payload.get("data") == "pong",
+                "WS ping → success=true / data=pong",
+            )
+
             ws.send(json.dumps({"request_id": "ci-unknown", "command": "ci_no_such_command"}))
             payload = json.loads(ws.recv(timeout=10))
+            check(
+                payload.get("request_id") == "ci-unknown" and payload.get("success") is False,
+                "WS 未知指令 → success=false",
+            )
     except Exception as exc:  # noqa: BLE001
-        fail(f"WS 未知指令检查失败：{type(exc).__name__}: {exc}")
+        fail(f"WS 握手 / 指令检查失败（{uri}）：{type(exc).__name__}: {exc}")
         return
-    check(
-        payload.get("request_id") == "ci-unknown" and payload.get("success") is False,
-        "WS 未知指令 → success=false",
-    )
 
 
 def check_logs(log_text: str) -> None:
@@ -475,11 +573,12 @@ def main() -> int:
     stderr_file = None
     log_text = ""
     try:
-        original_config, original_whs_config, http_port, ws_port = prepare_config()
+        original_config, original_whs_config, http_port, ws_port, ws_token = prepare_config()
         proc, log_dir, stdout_file, stderr_file = start_server(http_port)
         wait_ready(proc, http_port, log_dir)
         check_http(f"http://127.0.0.1:{http_port}")
-        check_ws(ws_port)
+        check_security_boundaries(f"http://127.0.0.1:{http_port}")
+        check_ws(ws_port, ws_token)
     finally:
         if proc is not None:
             stop_server(proc)

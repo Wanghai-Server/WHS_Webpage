@@ -6,7 +6,8 @@
  *   切换器变化都会触发向后端重新请求对应语言的内容；
  * - 右侧大纲（TOC）由 wiki_markdown 从标题自动解析并滚动联动；
  * - 展示历史贡献者（谁编写过该页面、各编辑几次）；
- * - 管理员可编辑 / 查看历史 / 删除。
+ * - 可编辑者有编辑 / 历史入口；删除仅管理员（permission>=3）或页面创建者可执行
+ *   （与后端 M-5 规则一致，且仍需满足页面 min_permission）。
  */
 import { ref, computed, watch, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -39,6 +40,7 @@ const outline = ref([])
 const loading = ref(true)
 const notFound = ref(false)
 const loadError = ref(false)
+const loadErrorText = ref('')
 
 const canWrite = computed(
   () => !!authState.user && (authState.user.permission || 0) >= 2
@@ -59,6 +61,15 @@ const canEditPage = computed(() => {
 const canManagePermission = computed(
   () => isAdmin.value && !!page.value && myPermission.value >= (page.value.min_permission || 2)
 )
+
+// 是否可删除本页：管理员或页面创建者，且满足页面 min_permission（与后端一致）
+const canDeletePage = computed(() => {
+  if (!canEditPage.value || !page.value || !authState.user) return false
+  return (
+    isAdmin.value ||
+    Number(page.value.author_uid) === Number(authState.user.uid)
+  )
+})
 
 const permissionSaving = ref(false)
 
@@ -122,6 +133,7 @@ async function loadPage() {
   loading.value = true
   notFound.value = false
   loadError.value = false
+  loadErrorText.value = ''
   try {
     const data = await wikiApi.getPage(slug.value, lang.value)
     if (data.redirect) {
@@ -135,6 +147,8 @@ async function loadPage() {
       notFound.value = true
       page.value = null
     } else {
+      // 410（保留段旧页面）等结构化错误直接展示后端双语提示
+      loadErrorText.value = err instanceof Error ? err.message : ''
       loadError.value = true
     }
   } finally {
@@ -181,8 +195,8 @@ async function removePage() {
   try {
     await wikiApi.deletePage(slug.value)
     router.push('/wiki')
-  } catch {
-    /* 删除失败保持原页 */
+  } catch (err) {
+    showTip('error', err instanceof Error ? err.message : t('pages.wiki.loadError'))
   }
 }
 </script>
@@ -197,7 +211,7 @@ async function removePage() {
 
       <!-- 加载失败 -->
       <div v-else-if="loadError" class="page-state">
-        <p>{{ t('pages.wiki.loadError') }}</p>
+        <p>{{ loadErrorText || t('pages.wiki.loadError') }}</p>
       </div>
 
       <!-- 页面不存在 -->
@@ -274,7 +288,7 @@ async function removePage() {
           </div>
         </footer>
 
-        <!-- 管理员操作 -->
+        <!-- 可编辑操作：编辑 / 历史；删除仅管理员或页面创建者 -->
         <div v-if="canEditPage" class="admin-actions">
           <RouterLink :to="`/wiki/edit/${page.slug}`" class="admin-btn">
             <Pencil :size="15" />
@@ -284,7 +298,7 @@ async function removePage() {
             <History :size="15" />
             {{ t('pages.wiki.actions.history') }}
           </RouterLink>
-          <button type="button" class="admin-btn danger" @click="removePage">
+          <button v-if="canDeletePage" type="button" class="admin-btn danger" @click="removePage">
             <Trash2 :size="15" />
             {{ t('pages.wiki.actions.delete') }}
           </button>

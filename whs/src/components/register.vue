@@ -255,7 +255,7 @@ async function doRegister() {
   })
   const data = await res.json().catch(() => ({}))
   if (res.ok) {
-    setAuth(data.token, { uid: data.uid })
+    setAuth(data.user || { uid: data.uid })
     fetchMe() // 注册成功：拉取完整用户信息填充公共变量（注册响应只有 uid）
     registeredUid.value = data.uid
     ticket.value = ''

@@ -1,19 +1,30 @@
-"""用户主页 / 关注 / 简介 / 设置 / 密码 / 注销 / 管理员路由。"""
+"""用户主页 / 关注 / 简介 / 设置 / 密码 / 注销 / 上传台账 / 管理员路由。"""
+import datetime
 import re
 import time
 from pathlib import Path
 
 from fastapi import APIRouter, Body, Depends
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from data.main.database.user_database import UserNotFoundError
+
+from mojang import lookup_premium_name
+from upload_store import (
+    delete_upload,
+    public_item,
+    remove_all_for_user,
+    usage_for,
+)
 
 from main import (
     EMAIL_RE,
     MC_NAME_RE,
     USERNAME_RE,
     VERIFY_CODES,
-    AVATAR_DIR,
+    bump_token_version,
+    can_manage_user,
+    clear_auth_cookies,
     _clear_failures,
     _error_response,
     _hash_password,
@@ -22,11 +33,27 @@ from main import (
     get_current_user,
     remove_player_whitelist,
     remove_user_whitelist,
+    upload_db,
     user_db,
     user_info_db,
 )
 
 router = APIRouter()
+
+# 小号：每个自然年最多新建 2 个（删除不退还额度）
+ALT_YEARLY_LIMIT = 2
+
+
+def _year_start_iso() -> str:
+    """当前自然年 1 月 1 日 00:00（本地时间）。"""
+    now = datetime.datetime.now()
+    return now.replace(
+        month=1, day=1, hour=0, minute=0, second=0, microsecond=0
+    ).isoformat(timespec="seconds")
+
+
+def _alt_created_this_year(uid: int) -> int:
+    return user_info_db.count_alt_creations_since(uid, _year_start_iso())
 
 
 @router.get("/api/user/by_player_name/{player_name}")
@@ -79,8 +106,8 @@ def user_profile(uid: int, user: dict | None = Depends(get_current_user)):
         "is_self": is_self,
         "is_following": is_following,
     }
-    # 仅本人或管理员可见的敏感字段（供设置页 / 管理员代管他人设置使用）
-    if is_self or (user is not None and (user.get("permission") or 0) >= 3):
+    # 仅本人或权限更高的管理者可见的敏感字段（C-2 / M-14）
+    if can_manage_user(user, uid):
         data["email"] = target["email"]
         data["permission"] = target.get("permission", 1)
         data["locked"] = bool(target.get("locked"))
@@ -126,10 +153,10 @@ def unfollow_user(uid: int, user: dict | None = Depends(get_current_user)):
 
 @router.post("/api/user/{uid}/profile")
 def save_profile(uid: int, payload: dict = Body(...), user: dict | None = Depends(get_current_user)):
-    """保存个人简介（Markdown）；需本人或管理员。"""
+    """保存个人简介（Markdown）；需本人或权限更高的管理员。"""
     if user is None:
         return _error_response("unauthorized", 401)
-    if user["uid"] != uid and (user.get("permission") or 0) < 3:
+    if not can_manage_user(user, uid):
         return _error_response("permission_denied", 403)
     if user_db.get_user(uid=uid) is None:
         raise UserNotFoundError(f"uid={uid} 的用户不存在")
@@ -142,10 +169,10 @@ def save_profile(uid: int, payload: dict = Body(...), user: dict | None = Depend
 
 @router.post("/api/user/{uid}/email")
 async def change_email(uid: int, payload: dict = Body(...), user: dict | None = Depends(get_current_user)):
-    """修改邮箱：需向新邮箱发送验证码 + 人机验证；需本人或管理员。"""
+    """修改邮箱：需向新邮箱发送验证码；需本人或权限更高的管理员。"""
     if user is None:
         return _error_response("unauthorized", 401)
-    if user["uid"] != uid and (user.get("permission") or 0) < 3:
+    if not can_manage_user(user, uid):
         return _error_response("permission_denied", 403)
     target = user_db.get_user(uid=uid)
     if target is None:
@@ -164,12 +191,15 @@ async def change_email(uid: int, payload: dict = Body(...), user: dict | None = 
         return _error_response("email_exists", 409)
     user_db.update_user(uid, email=email)
     VERIFY_CODES.pop(email, None)
+    # 管理员代改他人邮箱：吊销该用户所有旧会话
+    if int(user["uid"]) != int(uid):
+        bump_token_version(int(uid))
     return {"success": True}
 
 
 @router.post("/api/user/password_reset_verify")
 async def password_reset_verify(payload: dict = Body(...)):
-    """忘记密码第一页：验证 邮箱 + 邮箱验证码 + 人机验证（不消费验证码，第二页提交时消费）。"""
+    """忘记密码第一页：验证 邮箱 + 邮箱验证码（不消费验证码，第二页提交时消费）。"""
     email = (payload.get("email") or "").strip()
     code = (payload.get("code") or "").strip()
     if not EMAIL_RE.fullmatch(email):
@@ -184,7 +214,7 @@ async def password_reset_verify(payload: dict = Body(...)):
 
 @router.post("/api/user/password_reset")
 async def password_reset(payload: dict = Body(...)):
-    """忘记密码第二页：用邮箱验证码 + 新密码重置密码；重置后解锁账号并清零失败计数。"""
+    """忘记密码第二页：用邮箱验证码 + 新密码重置密码；重置后解锁并吊销所有会话。"""
     email = (payload.get("email") or "").strip()
     code = (payload.get("code") or "").strip()
     new_hash = payload.get("new_password") or ""
@@ -200,25 +230,25 @@ async def password_reset(payload: dict = Body(...)):
         return _error_response("code_invalid", 400)
     VERIFY_CODES.pop(email, None)
     user_db.update_user(user["uid"], password=_hash_password(new_hash))
-    # 重置密码后解锁账号并清零失败计数（若之前因输错密码被锁定）
+    # 重置密码后解锁账号、清零失败计数，并吊销所有旧会话
     user_db.set_locked(user["uid"], False)
     _clear_failures(user["uid"])
+    bump_token_version(user["uid"])
     return {"success": True}
 
 
 @router.post("/api/user/{uid}/password_verify")
 async def verify_password_change(uid: int, payload: dict = Body(...), user: dict | None = Depends(get_current_user)):
-    """修改密码第一页：验证 邮箱验证码(发到本人邮箱) + 旧密码 + 人机验证，全部通过才允许进入新密码页。"""
+    """修改密码第一页：验证 邮箱验证码(发到本人邮箱) + 旧密码，全部通过才允许进入新密码页。"""
     if user is None:
         return _error_response("unauthorized", 401)
-    if user["uid"] != uid and (user.get("permission") or 0) < 3:
+    if not can_manage_user(user, uid):
         return _error_response("permission_denied", 403)
     target = user_db.get_user(uid=uid)
     if target is None:
         raise UserNotFoundError(f"uid={uid} 的用户不存在")
     code = (payload.get("code") or "").strip()
     old_hash = payload.get("old_password") or ""
-    # 验证码发送到用户当前邮箱（前端不展示邮箱，后端取本人邮箱校验）
     email = target["email"]
     rec = VERIFY_CODES.get(email)
     if not rec or rec["exp"] < time.time() or rec["code"] != code:
@@ -231,10 +261,10 @@ async def verify_password_change(uid: int, payload: dict = Body(...), user: dict
 
 @router.post("/api/user/{uid}/password")
 def change_password(uid: int, payload: dict = Body(...), user: dict | None = Depends(get_current_user)):
-    """修改密码：需校验旧密码；需本人或管理员。"""
+    """修改密码：需校验旧密码；需本人或权限更高的管理员。成功后会吊销所有会话。"""
     if user is None:
         return _error_response("unauthorized", 401)
-    if user["uid"] != uid and (user.get("permission") or 0) < 3:
+    if not can_manage_user(user, uid):
         return _error_response("permission_denied", 403)
     target = user_db.get_user(uid=uid)
     if target is None:
@@ -246,12 +276,17 @@ def change_password(uid: int, payload: dict = Body(...), user: dict | None = Dep
     if not _verify_password(target["password"], old_hash):
         return _error_response("old_password_invalid", 400)
     user_db.update_user(uid, password=_hash_password(new_hash))
-    return {"success": True}
+    bump_token_version(int(uid))
+    json_response = JSONResponse(content={"success": True})
+    # 本人改密：当前浏览器的 Cookie 也一并清除，前端引导重新登录
+    if int(user["uid"]) == int(uid):
+        clear_auth_cookies(json_response)
+    return json_response
 
 
 @router.post("/api/user/{uid}/cancel")
 async def cancel_account(uid: int, payload: dict = Body(...), user: dict | None = Depends(get_current_user)):
-    """注销账号：验证 旧密码 + 邮箱验证码 + 人机验证 后完整删除账号与数据（仅限本人）。"""
+    """注销账号：验证 旧密码 + 邮箱验证码 后完整删除账号与数据（仅限本人）。"""
     if user is None:
         return _error_response("unauthorized", 401)
     if user["uid"] != uid:
@@ -269,21 +304,19 @@ async def cancel_account(uid: int, payload: dict = Body(...), user: dict | None 
         return _error_response("old_password_invalid", 400)
     VERIFY_CODES.pop(email, None)
 
-    # 完整清理：头像文件 + 关注列表引用 + 扩展信息 + 用户记录
-    avatar = target.get("avatar")
-    if avatar:
-        avatar_path = AVATAR_DIR / Path(avatar).name
-        if avatar_path.is_file():
-            avatar_path.unlink()
+    # 完整清理：头像文件 + 上传台账文件 + 关注列表引用 + 扩展信息 + 用户记录
+    remove_all_for_user(uid)
     user_info_db.purge_user_refs(uid)
     user_info_db.delete_user_info(uid)
     user_db.delete_user(uid)
-    return {"success": True}
+    json_response = JSONResponse(content={"success": True})
+    clear_auth_cookies(json_response)
+    return json_response
 
 
 @router.post("/api/user/{uid}/ban")
 def set_user_banned(uid: int, payload: dict = Body(...), user: dict | None = Depends(get_current_user)):
-    """封禁 / 解封用户；仅管理员，且只能封禁权限【严格低于自己】的用户（同级及以上不可封禁）。"""
+    """封禁 / 解封用户；仅管理员，且只能封禁权限【严格低于自己】的用户。"""
     if user is None:
         return _error_response("unauthorized", 401)
     if (user.get("permission") or 0) < 3:
@@ -300,6 +333,7 @@ def set_user_banned(uid: int, payload: dict = Body(...), user: dict | None = Dep
     # 封禁即移除该用户全部白名单关联（主账号 + 小号）；解封不自动加回
     if banned:
         remove_user_whitelist(uid)
+        bump_token_version(int(uid))
     return {"success": True, "banned": banned}
 
 
@@ -339,11 +373,7 @@ def admin_list_users(
     q: str = "",
     user: dict | None = Depends(get_current_user),
 ):
-    """管理员用户列表（分页 + 关键词搜索）。
-
-    q 为空 / 空白不过滤；否则按 username / fullname / email 大小写不敏感子串匹配，
-    q 为纯数字时额外按 uid 精确匹配。分页在过滤后的集合上做，total 为过滤后总数。
-    """
+    """管理员用户列表（分页 + 关键词搜索）。"""
     if user is None:
         return _error_response("unauthorized", 401)
     if (user.get("permission") or 0) < 3:
@@ -431,24 +461,27 @@ def user_followings(uid: int):
 # ---------------------------------------------------------------------------
 
 def _build_accounts(uid: int) -> dict:
-    """组装某用户的游戏账户数据（主账号 + 小号 + 正版标签）。"""
+    """组装某用户的游戏账户数据（主账号 + 小号 + 正版标签 + 年度小号额度）。"""
     info = user_info_db.get_user_info(uid) or {}
     player_name = info.get("player_name") or ""
     flags = user_info_db.get_premium_flags(uid)
     alts = user_info_db.get_alt_accounts(uid)
+    created = _alt_created_this_year(uid)
     return {
         "player_name": player_name,
-        "premium": flags.get(player_name, ""),  # 主账号正版标签（未设置为空）
+        "premium": flags.get(player_name, ""),
         "alts": [{"name": n, "premium": flags.get(n, "")} for n in alts],
-        "max_alts": 2,
+        "alt_limit_per_year": ALT_YEARLY_LIMIT,
+        "alts_created_this_year": created,
+        "alts_remaining_this_year": max(0, ALT_YEARLY_LIMIT - created),
     }
 
 
-def _require_self_or_admin(uid: int, user: dict | None):
-    """本人或管理员校验；不通过时返回错误响应，通过返回 None。"""
+def _require_self_or_manager(uid: int, user: dict | None):
+    """本人或权限更高的管理员；不通过时返回错误响应，通过返回 None。"""
     if user is None:
         return _error_response("unauthorized", 401)
-    if user["uid"] != uid and (user.get("permission") or 0) < 3:
+    if not can_manage_user(user, uid):
         return _error_response("permission_denied", 403)
     if user_db.get_user(uid=uid) is None:
         raise UserNotFoundError(f"uid={uid} 的用户不存在")
@@ -458,7 +491,7 @@ def _require_self_or_admin(uid: int, user: dict | None):
 @router.get("/api/user/{uid}/accounts")
 def user_accounts(uid: int, user: dict | None = Depends(get_current_user)):
     """查询游戏账户（主账号 / 小号 / 各自正版标签）；仅本人或管理员。"""
-    err = _require_self_or_admin(uid, user)
+    err = _require_self_or_manager(uid, user)
     if err is not None:
         return err
     return _build_accounts(uid)
@@ -467,7 +500,7 @@ def user_accounts(uid: int, user: dict | None = Depends(get_current_user)):
 @router.post("/api/user/{uid}/premium")
 def set_main_premium(uid: int, payload: dict = Body(...), user: dict | None = Depends(get_current_user)):
     """修改主账号的正版状态；仅本人或管理员。"""
-    err = _require_self_or_admin(uid, user)
+    err = _require_self_or_manager(uid, user)
     if err is not None:
         return err
     info = user_info_db.get_user_info(uid) or {}
@@ -483,8 +516,8 @@ def set_main_premium(uid: int, payload: dict = Body(...), user: dict | None = De
 
 @router.post("/api/user/{uid}/alts")
 def add_alt_account(uid: int, payload: dict = Body(...), user: dict | None = Depends(get_current_user)):
-    """添加小号（最多两个；全局查重：不得与其它用户的主账号/小号重复）；仅本人或管理员。"""
-    err = _require_self_or_admin(uid, user)
+    """添加小号：每个自然年最多 2 个；正版小号需通过 Mojang 校验，离线小号不校验。"""
+    err = _require_self_or_manager(uid, user)
     if err is not None:
         return err
     name = str(payload.get("name") or "").strip()
@@ -497,15 +530,24 @@ def add_alt_account(uid: int, payload: dict = Body(...), user: dict | None = Dep
     player_name = info.get("player_name") or ""
     if not player_name:
         return _error_response("no_main_account", 400)
-    # 本用户内：不得与主账号或已有小号重复（重复检查优先于数量上限，便于提示）
+    # 本用户内：不得与主账号或已有小号重复
     if name == player_name or name in user_info_db.get_alt_accounts(uid):
         return _error_response("player_name_exists", 409)
     # 全局查重：不得与其它用户的主账号/小号重复
     if user_info_db.account_name_taken_by_other(uid, name):
         return _error_response("player_name_exists", 409)
-    if len(user_info_db.get_alt_accounts(uid)) >= 2:
-        return _error_response("alt_accounts_full", 400)
+    # 年度额度：自然年最多 2 个（删除小号不退还）
+    if _alt_created_this_year(uid) >= ALT_YEARLY_LIMIT:
+        return _error_response("alt_quota_exceeded", 429)
+    # 正版小号：Mojang 校验（仅验证名字存在，不证明归属）；离线小号不校验
+    if premium == "premium":
+        exists = lookup_premium_name(name)
+        if exists is False:
+            return _error_response("player_name_not_premium", 400)
+        if exists is None:
+            return _error_response("player_name_verify_unavailable", 503)
     user_info_db.add_alt_account(uid, name, premium)
+    user_info_db.add_alt_creation(uid, name)
     # 注册小号自动加入游戏服务器白名单（幂等；失败仅记日志，不影响注册结果）
     add_player_whitelist(name)
     return {"success": True, "accounts": _build_accounts(uid)}
@@ -513,8 +555,8 @@ def add_alt_account(uid: int, payload: dict = Body(...), user: dict | None = Dep
 
 @router.delete("/api/user/{uid}/alts/{alt_name}")
 def remove_alt_account(uid: int, alt_name: str, user: dict | None = Depends(get_current_user)):
-    """注销小号（主账号不可注销）；仅本人或管理员。"""
-    err = _require_self_or_admin(uid, user)
+    """注销小号（主账号不可注销）；年度额度不退还。"""
+    err = _require_self_or_manager(uid, user)
     if err is not None:
         return err
     alt_name = alt_name.strip()
@@ -525,3 +567,51 @@ def remove_alt_account(uid: int, alt_name: str, user: dict | None = Depends(get_
     if removed:
         remove_player_whitelist(alt_name)
     return {"success": True, "removed": removed, "accounts": _build_accounts(uid)}
+
+
+# ---------------------------------------------------------------------------
+# 上传台账：查看 / 删除自己上传过的文件（M-9）
+# ---------------------------------------------------------------------------
+
+
+@router.get("/api/user/{uid}/uploads")
+def list_user_uploads(uid: int, user: dict | None = Depends(get_current_user)):
+    """列出某用户上传过的文件与配额用量（本人或权限更高的管理员）。"""
+    if user is None:
+        return _error_response("unauthorized", 401)
+    if not can_manage_user(user, uid):
+        return _error_response("permission_denied", 403)
+    target = user_db.get_user(uid=uid)
+    if target is None:
+        raise UserNotFoundError(f"uid={uid} 的用户不存在")
+    rows = upload_db.list_for_user(uid)
+    return {
+        "items": [public_item(row) for row in rows],
+        "usage": usage_for(uid, target),
+    }
+
+
+@router.delete("/api/user/{uid}/uploads/{upload_id}")
+def delete_user_upload(
+    uid: int,
+    upload_id: int,
+    user: dict | None = Depends(get_current_user),
+):
+    """删除一条上传记录及其磁盘文件（本人或权限更高的管理员）。"""
+    if user is None:
+        return _error_response("unauthorized", 401)
+    if not can_manage_user(user, uid):
+        return _error_response("permission_denied", 403)
+    row = upload_db.get(upload_id)
+    if row is None or int(row.get("uid") or 0) != int(uid):
+        return _error_response("upload_not_found", 404)
+    removed = delete_upload(upload_id)
+    if removed is None:
+        return _error_response("upload_not_found", 404)
+    # 删除头像时清空 users.avatar，避免留下悬空的头像文件名
+    if str(removed.get("kind") or "") == "avatar":
+        target = user_db.get_user(uid=uid)
+        if target is not None and target.get("avatar") == removed.get("filename"):
+            user_db.set_avatar(uid, None)
+    target = user_db.get_user(uid=uid)
+    return {"success": True, "usage": usage_for(uid, target)}

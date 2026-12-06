@@ -19,7 +19,7 @@ subjective 是否主观题（不计分）       可选，默认 false（对主�
 options  选项映射 {a: {text/image}}   选择题必填
 answer 标准答案（单选 str / 多选 list 可选（用于自动判分；主观题忽略）
       / 填空 list[可接受答案]）
-allow_upload 是否允许上传文件（图片） 可选，默认 false（仅 fill_blank 有意义）
+allow_upload 是否允许上传文件（图片） 可选，默认 false（仅 fill_blank / subjective 有意义）
 ====  =============================  =============================================
 
 顶部 ``total_score`` 为试卷总分（整数 >= 0，页首展示）。
@@ -112,13 +112,14 @@ def _validate_question(qid: int, q: dict) -> None:
                         )
             else:
                 raise ExamConfigError(f"题目 {qid}（填空题）的 answer 格式不合法")
-        allow_upload = q.get("allow_upload")
-        if allow_upload is not None and not isinstance(allow_upload, bool):
-            raise ExamConfigError(f"题目 {qid} 的 allow_upload 必须为布尔值")
     else:  # subjective 主观题：文本作答，无选项，不计分
         answer = q.get("answer")
         if answer is not None and not isinstance(answer, str):
             raise ExamConfigError(f"题目 {qid}（主观题）的 answer 必须为字符串（如有）")
+    # 图片附件开关：填空题与主观题都可开启（其余题型忽略）
+    allow_upload = q.get("allow_upload")
+    if allow_upload is not None and not isinstance(allow_upload, bool):
+        raise ExamConfigError(f"题目 {qid} 的 allow_upload 必须为布尔值")
     image = q.get("image")
     if image is not None and not isinstance(image, str):
         raise ExamConfigError(f"题目 {qid} 的 image 必须为字符串")
@@ -142,6 +143,31 @@ def fill_blank_blanks(answer) -> list[list[str]]:
     return [[str(x) for x in blank] for blank in answer]
 
 
+def _normalize_tips_doc(value) -> str:
+    """校验试卷说明文档地址（M-8）。
+
+    只接受「同源相对路径」：以单个 ``/`` 开头、且不以 ``//`` 开头；
+    拒绝绝对 URL（``http://`` / ``https://`` 等）、协议相对地址（``//host``）
+    与空值以外的任何格式，避免前端 ``<a href>`` / 文档查看器被 ``javascript:``
+    或外部地址利用。
+    """
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ExamConfigError("tips_doc 必须为字符串（试卷说明文档地址）")
+    value = value.strip()
+    if not value:
+        return ""
+    if not value.startswith("/") or value.startswith("//"):
+        raise ExamConfigError(
+            "tips_doc 只能为同源相对路径（以 / 开头且不以 // 开头）或留空"
+        )
+    # 控制字符 / 空白会让 URL 解析产生歧义，一律拒绝
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in value):
+        raise ExamConfigError("tips_doc 不能包含空白或控制字符")
+    return value
+
+
 def validate_exam_dict(data: dict) -> dict:
     """校验并规范化试卷字典（与 load_exam_config 同一套校验）。
 
@@ -157,9 +183,7 @@ def validate_exam_dict(data: dict) -> dict:
     tips = data.get("tips")
     if tips is not None and not isinstance(tips, str):
         raise ExamConfigError("tips 必须为字符串（试卷说明，支持 Markdown）")
-    tips_doc = data.get("tips_doc")
-    if tips_doc is not None and not isinstance(tips_doc, str):
-        raise ExamConfigError("tips_doc 必须为字符串（试卷说明文档地址）")
+    tips_doc = _normalize_tips_doc(data.get("tips_doc"))
     result = {}
     for key, q in questions.items():
         try:

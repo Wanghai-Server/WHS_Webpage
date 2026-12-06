@@ -3,7 +3,8 @@
  * 维基编辑器：双栏（源码 + 实时预览）。
  *
  * - 编辑语言跟随站点语言（底部导航栏切换）；各语言内容独立加载与保存；
- * - 新页面可输入 slug；编辑页可改 slug（保存 = 新建新路径 + 删除原路径，双语言一并迁移）；
+ * - 新页面可输入 slug；编辑页可改 slug（保存 = 乐观锁保存内容 + 调用改名接口，
+ *   由服务端在同一事务内迁移 slug、保留全部修订与页面权限并建旧→新重定向）；
  * - 乐观锁：保存携带 base_rev，409 冲突时弹窗选择"加载最新"或"强制保存"；
  * - 未保存修改：路由离开确认 + beforeunload 守卫。
  */
@@ -54,6 +55,8 @@ const originalSlug = computed(() => paramSlug.value)
 const myPermission = computed(() =>
   authState.user ? authState.user.permission || 0 : 0
 )
+// 消歧义标志仅管理员可修改（与后端 L-9 一致）
+const canEditDisambig = computed(() => myPermission.value >= 3)
 // 权限门：新建页面按默认 2 校验；编辑页面按该页 min_permission 校验
 const denied = ref(false)
 const minPermission = ref(2)
@@ -61,7 +64,7 @@ const minPermission = ref(2)
 const slug = ref(isNew.value ? querySlug.value : paramSlug.value)
 const text = ref('')
 const summary = ref('')
-// 消歧义页标记（保存时随内容提交）
+// 消歧义页标记（保存时随内容提交；普通成员的该字段会被后端忽略）
 const disambig = ref(false)
 // 编辑语言跟随站点语言（底部导航栏切换），不提供页内切换器
 const saving = ref(false)
@@ -80,6 +83,8 @@ const conflict = ref(false)
 let conflictNewRev = 0
 
 const SLUG_RE = /^[a-z0-9-]+(?:\/[a-z0-9-]+)*$/
+// 保留段名会被服务端路由遮蔽（history / permission），前端提前给出提示
+const RESERVED_SLUG_SEGMENTS = new Set(['history', 'permission'])
 
 // ---------------- 数据加载 ----------------
 
@@ -476,6 +481,10 @@ function validate() {
     slugError.value = t('pages.wiki.editor.slugHint')
     return false
   }
+  if (s.split('/').some((seg) => RESERVED_SLUG_SEGMENTS.has(seg))) {
+    slugError.value = t('pages.wiki.editor.slugHint')
+    return false
+  }
   slug.value = s
   return true
 }
@@ -486,42 +495,48 @@ async function save() {
   if (!validate()) return
   const content = text.value.trim()
   if (!content) return
+  const targetSlug = slug.value
+  const renaming = !isNew.value && targetSlug !== originalSlug.value
   saving.value = true
   try {
     if (isNew.value) {
-      await wikiApi.createPage(slug.value, content, lang.value, disambig.value)
+      await wikiApi.createPage(targetSlug, content, lang.value, disambig.value)
       // 标记已保存（新建模式 originals 原本为空，不更新会导致离开守卫误报"未保存"）
       originals[lang.value] = text.value
       undoStack.value = []
-      router.push(`/wiki/page/${slug.value}`)
+      router.push(`/wiki/page/${targetSlug}`)
       return
     }
-    if (slug.value === originalSlug.value) {
-      const data = await wikiApi.updatePage(
-        slug.value, content, lang.value, revNos[lang.value], summary.value.trim() || null, disambig.value
-      )
-      revNos[lang.value] = data.page.rev_no
-      originals[lang.value] = text.value
-      undoStack.value = []
-      flashSaved()
-      router.push(`/wiki/page/${slug.value}`)
-      return
+    // 先按乐观锁保存当前语言内容；改名不改修订号，成功后再迁移 slug
+    const data = await wikiApi.updatePage(
+      originalSlug.value, content, lang.value, revNos[lang.value],
+      summary.value.trim() || null, disambig.value
+    )
+    revNos[lang.value] = data.page.rev_no
+    originals[lang.value] = text.value
+    if (renaming) {
+      // 服务端事务迁移：保留 min_permission / 全部修订，并创建旧→新重定向
+      await wikiApi.renamePage(originalSlug.value, targetSlug, lang.value)
     }
-    // 改名：先建新路径（迁移双语言），再删旧路径
-    await renamePage(content)
+    undoStack.value = []
+    flashSaved()
+    router.push(`/wiki/page/${targetSlug}`)
   } catch (err) {
     if (err instanceof WikiApiError && err.code === 'wiki_revision_conflict') {
       conflict.value = true
       conflictNewRev = 0
       try {
-        const latest = await wikiApi.getPage(slug.value, lang.value)
+        const latest = await wikiApi.getPage(originalSlug.value, lang.value)
         conflictNewRev = latest.page.rev_no
       } catch {
         /* 忽略 */
       }
       return
     }
-    if (err instanceof WikiApiError && err.code === 'wiki_slug_exists') {
+    if (
+      err instanceof WikiApiError &&
+      ['wiki_slug_exists', 'wiki_slug_invalid', 'wiki_slug_reserved'].includes(err.code)
+    ) {
       slugError.value = String(err.message)
       return
     }
@@ -534,15 +549,18 @@ async function save() {
 async function forceSave() {
   conflict.value = false
   saving.value = true
+  const targetSlug = slug.value
+  const renaming = !isNew.value && targetSlug !== originalSlug.value
   try {
     revNos[lang.value] = conflictNewRev
     await wikiApi.updatePage(
-      slug.value, text.value.trim(), lang.value,
+      originalSlug.value, text.value.trim(), lang.value,
       revNos[lang.value], summary.value.trim() || null, disambig.value
     )
+    if (renaming) await wikiApi.renamePage(originalSlug.value, targetSlug, lang.value)
     originals[lang.value] = text.value
     undoStack.value = []
-    router.push(`/wiki/page/${slug.value}`)
+    router.push(`/wiki/page/${targetSlug}`)
   } catch (err) {
     await showSaveError(err)
   } finally {
@@ -554,7 +572,7 @@ async function loadLatest() {
   conflict.value = false
   const l = lang.value
   try {
-    const data = await wikiApi.getPage(slug.value, l)
+    const data = await wikiApi.getPage(originalSlug.value, l)
     if (data.redirect) {
       router.replace(`/wiki/edit/${data.redirect}`)
       return
@@ -570,35 +588,6 @@ async function loadLatest() {
   } catch {
     /* 忽略 */
   }
-}
-
-// 改名保存：双语言一并迁移
-async function renamePage(currentContent) {
-  const other = lang.value === 'en' ? 'zh' : 'en'
-  if (!loaded[other]) await loadLang(other)
-  const otherContent = originals[other]
-
-  // 1) 在新路径下创建当前语言（若新路径已存在则报错）
-  await wikiApi.createPage(slug.value, currentContent, lang.value, disambig.value)
-  // 2) 迁移另一语言（新页面该语言尚无修订，base_rev=0）
-  if (otherContent && otherContent.trim()) {
-    await wikiApi.updatePage(slug.value, otherContent, other, 0, null, disambig.value)
-  }
-  // 3) 删除旧路径（若因存在子页面失败，则保留旧页，提示用户）
-  try {
-    await wikiApi.deletePage(originalSlug.value)
-  } catch (err) {
-    await showSaveError(err)
-  }
-  // 4) 旧路径 -> 新路径重定向（旧链接自动跳转；删除失败时来源仍是页面会被拒绝）
-  try {
-    await wikiApi.createRedirect(originalSlug.value, slug.value)
-  } catch (err) {
-    await showSaveError(err)
-  }
-  originals[lang.value] = text.value
-  undoStack.value = []
-  router.push(`/wiki/page/${slug.value}`)
 }
 
 function flashSaved() {
@@ -637,9 +626,6 @@ const charCount = computed(() => text.value.replace(/\s/g, '').length)
         :placeholder="t('pages.wiki.editor.slugPlaceholder')"
       />
       <span v-if="slugError" class="slug-error">{{ slugError }}</span>
-      <span v-else-if="!isNew && slug !== originalSlug" class="slug-warn">
-        {{ t('pages.wiki.editor.renameWarning') }}
-      </span>
 
       <span v-if="savedFlash" class="saved-tag">{{ t('pages.wiki.editor.saved') }}</span>
       <span v-else-if="dirty" class="dirty-tag">{{ t('pages.wiki.editor.dirty') }}</span>
@@ -670,7 +656,7 @@ const charCount = computed(() => text.value.replace(/\s/g, '').length)
         class="summary-input"
         :placeholder="t('pages.wiki.editor.summary')"
       />
-      <label class="disambig-check">
+      <label v-if="canEditDisambig" class="disambig-check">
         <input v-model="disambig" type="checkbox" />
         {{ t('pages.wiki.editor.disambig') }}
       </label>
@@ -969,11 +955,6 @@ const charCount = computed(() => text.value.replace(/\s/g, '').length)
 .slug-error {
   font-size: 12px;
   color: #e5484d;
-}
-
-.slug-warn {
-  font-size: 12px;
-  color: var(--notice-color);
 }
 
 .saved-tag,

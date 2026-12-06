@@ -6,11 +6,12 @@
 import i18n from '../../i18n'
 
 export class AiApiError extends Error {
-  constructor(code, message, retryable = false) {
+  constructor(code, message, retryable = false, status = 0) {
     super(message || code)
     this.name = 'AiApiError'
     this.code = code || 'ai_failed'
     this.retryable = retryable
+    this.status = status
   }
 }
 
@@ -21,8 +22,8 @@ function authHeaders(token, extra = {}) {
   }
 }
 
-/** 后端错误消息是 {zh, en}，按当前界面语言取一条。 */
-function localMessage(data) {
+/** 后端错误消息是 {zh, en}，按当前界面语言取一条；字符串原样返回。 */
+export function localMessage(data) {
   const message = data && data.message
   if (!message) return ''
   if (typeof message === 'string') return message
@@ -32,12 +33,18 @@ function localMessage(data) {
 
 async function readError(res) {
   const data = await res.json().catch(() => ({}))
-  return new AiApiError(data.code, localMessage(data), false)
+  return new AiApiError(data.code, localMessage(data), false, res.status)
 }
 
-/** AI 服务状态：{enabled, connected, available, hub, features, error}。 */
-export async function fetchAiStatus(signal) {
-  const res = await fetch('/api/ai/status', { signal })
+/**
+ * AI 服务状态：登录后返回完整状态，匿名只返回 {enabled, available}。
+ * 带上 token 才能拿到完整状态；401/403 由调用方按未登录处理。
+ */
+export async function fetchAiStatus(token, signal) {
+  const res = await fetch('/api/ai/status', {
+    headers: authHeaders(token),
+    signal,
+  })
   if (!res.ok) throw await readError(res)
   return res.json()
 }

@@ -9,7 +9,7 @@ import { useTips } from '../composables/useTips'
 // 「管理游戏账户」板块（用户设置-基本资料下）：
 // - 非正式成员（permission < 2）：只展示"→成为我们的正式成员"按钮；
 // - 正式成员：展示主账号（player_name + 主账号徽章 + 正版标签，可改正版状态）
-//   与小号列表（可添加/注销，最多两个，正版标签在创建时选择）。
+//   与小号列表（可添加/注销；每个自然年最多新建 2 个，正版标签在创建时选择）。
 const props = defineProps({
   user: { type: Object, required: true }, // { uid, permission, ... }
   // 嵌入悬浮窗时使用：去掉外层卡片样式与标题，由宿主对话框提供容器
@@ -23,10 +23,25 @@ const { showTip } = useTips()
 
 const isMember = computed(() => (props.user.permission ?? 0) >= 2)
 
-// 账户数据：{player_name, premium, alts:[{name,premium}], max_alts}
+// 账户数据：
+// {player_name, premium, alts:[{name,premium}],
+//  alt_limit_per_year, alts_created_this_year, alts_remaining_this_year}
 const accounts = ref(null)
 const loading = ref(false)
 const busy = ref(false)
+
+// 新增小号失败时按错误码显示对应提示（其余错误回退后端双语消息）
+const ALT_ERROR_KEYS = {
+  alt_quota_exceeded: 'settings.altQuotaExceeded',
+  player_name_not_premium: 'settings.altPremiumInvalid',
+  player_name_verify_unavailable: 'settings.altVerifyUnavailable',
+}
+
+function altErrorMessage(data) {
+  const key = data && ALT_ERROR_KEYS[data.code]
+  if (key) return t(key)
+  return localMessage(data)
+}
 
 // 弹窗状态
 const showAddAlt = ref(false)
@@ -115,7 +130,7 @@ async function addAlt() {
       newAltPremium.value = ''
       await fetchAccounts()
     } else {
-      showTip('error', localMessage(data))
+      showTip('error', altErrorMessage(data))
     }
   } catch (e) {
     showTip('error', t('auth.request_failed'))
@@ -225,15 +240,22 @@ async function saveMainPremium() {
             <button
               type="button"
               class="btn modify"
-              :disabled="busy || accounts.alts.length >= accounts.max_alts"
-              :title="accounts.alts.length >= accounts.max_alts ? t('settings.altMaxReached') : ''"
+              :disabled="busy || accounts.alts_remaining_this_year <= 0"
+              :title="accounts.alts_remaining_this_year <= 0 ? t('settings.altQuotaExceeded') : ''"
               @click="showAddAlt = true"
             >
               <Plus :size="16" />
               <span>{{ t('settings.addAlt') }}</span>
             </button>
           </div>
-          <p v-if="accounts.alts.length >= accounts.max_alts" class="alt-hint">{{ t('settings.altMaxReached') }}</p>
+          <p class="alt-hint" :class="{ 'alt-hint-warn': accounts.alts_remaining_this_year <= 0 }">
+            {{
+              t('settings.altQuotaHint', {
+                n: accounts.alts_remaining_this_year,
+                limit: accounts.alt_limit_per_year,
+              })
+            }}
+          </p>
           <p v-if="accounts.alts.length === 0" class="alts-empty">{{ t('settings.noAlts') }}</p>
           <div v-for="alt in accounts.alts" :key="alt.name" class="account-row">
             <span class="account-name">{{ alt.name }}</span>
@@ -275,6 +297,9 @@ async function saveMainPremium() {
                     <span>{{ t('settings.premiumNo') }}</span>
                   </label>
                 </div>
+                <p v-if="newAltPremium === 'premium'" class="alt-hint">
+                  {{ t('settings.altPremiumVerifyHint') }}
+                </p>
               </div>
               <div class="dialog-actions">
                 <button type="button" class="btn cancel" @click="showAddAlt = false">{{ t('message.close') }}</button>
@@ -425,6 +450,11 @@ async function saveMainPremium() {
   margin: 0;
   font-size: 12.5px;
   color: var(--links-color);
+}
+
+/* 年度小号额度用完：提示改用危险色，与禁用按钮呼应 */
+.alt-hint-warn {
+  color: #e5484d;
 }
 
 /* 按钮（与 user_settings 同款） */

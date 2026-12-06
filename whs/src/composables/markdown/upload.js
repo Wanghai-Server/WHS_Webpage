@@ -3,7 +3,8 @@
  *
  * - 允许类型 / 大小限制与 Wiki 媒体上传一致（后端共用 api/media_upload.py）；
  * - 上传到独立目录 data/markdown_upload/（接口 /api/markdown/upload）；
- * - 登录用户即可上传（与 Wiki 上传要求的权限不同）。
+ * - 登录态由 HttpOnly Cookie 提供，不读取 localStorage token；
+ *   全局 fetch 拦截器会自动附带 CSRF 头。
  */
 import i18n from '../../i18n'
 
@@ -51,19 +52,36 @@ function localMessage(data) {
   return message[locale] || message.zh || message.en || ''
 }
 
+// 非 2xx 且响应体不是 JSON 时（网关 / 反向代理 / 请求体超限），按状态码兜底提示。
+function statusMessage(status) {
+  if (status === 413) return i18n.global.t('markdown.fileTooLarge')
+  if (status === 429) return i18n.global.t('markdown.uploadRateLimited')
+  if (status === 403) return i18n.global.t('markdown.uploadForbidden')
+  if (status === 401) return i18n.global.t('markdown.uploadLoginRequired')
+  return ''
+}
+
+// 413（单文件超限 / 总配额满）与 429（本月配额）后端均返回双语 message，优先展示；
+// 只在响应体不可解析时按状态码兜底，避免界面只出现 “HTTP 413” 这类不可读信息。
+function uploadErrorMessage(res, data) {
+  return (
+    localMessage(data) ||
+    statusMessage(res.status) ||
+    i18n.global.t('markdown.uploadFailed')
+  )
+}
+
 /**
  * 上传媒体文件到 /api/markdown/upload。
  * @returns {Promise<{url: string, type: 'image'|'video'|'audio', original: string}>}
  */
 export async function uploadMarkdownFile(file) {
-  const token = localStorage.getItem('token')
   const form = new FormData()
   form.append('file', file)
   let res
   try {
     res = await fetch('/api/markdown/upload', {
       method: 'POST',
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
       body: form,
     })
   } catch {
@@ -71,7 +89,7 @@ export async function uploadMarkdownFile(file) {
   }
   const data = await res.json().catch(() => ({}))
   if (!res.ok || !data || !data.url) {
-    throw new Error(localMessage(data) || i18n.global.t('markdown.uploadFailed'))
+    throw new Error(uploadErrorMessage(res, data))
   }
   return data
 }

@@ -4,6 +4,7 @@ import datetime
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
 import smtplib
@@ -48,6 +49,30 @@ from data.main.database.wiki_database import (
     WikiDatabase,
     WikiDatabaseError,
 )
+from data.main.database.upload_database import UploadDatabase
+
+from security import (
+    BoundedTTLDict,
+    BodyLimitMiddleware,
+    CSRF_COOKIE,
+    CSRF_HEADER,
+    SlidingWindowLimiter,
+    TOKEN_COOKIE,
+    apply_security_headers,
+    client_ip,
+    csrf_exempt,
+    is_unsafe_method,
+    parse_bool,
+    request_is_https,
+)
+from upload_store import (
+    AVATAR_DIR,
+    EXAM_IMAGE_DIR,
+    EXAM_UPLOAD_DIR,
+    MARKDOWN_UPLOAD_DIR,
+    WIKI_UPLOAD_DIR,
+    UploadError,
+)
 
 # 用户数据库实例：随服务启动连接、随服务关闭释放。
 user_db = UserDatabase()
@@ -56,11 +81,17 @@ message_db = MessageDatabase()
 exam_db = ExamDatabase()
 wiki_db = WikiDatabase()
 feedback_db = FeedbackDatabase()
+upload_db = UploadDatabase()
 
-# MCDR 插件通信的 WS 命令服务：仅监听环回地址，端口来自 config.json 的 ws_port。
+# MCDR 插件通信的 WS 命令服务：仅监听环回地址，端口与鉴权 token 来自 config.json。
 from ws_server import WsCommandServer  # noqa: E402
 
-ws_server = WsCommandServer("127.0.0.1", int(read_config().get("ws_port") or 8765))
+_ws_config = read_config()
+ws_server = WsCommandServer(
+    "127.0.0.1",
+    int(_ws_config.get("ws_port") or 8765),
+    token=str(_ws_config.get("ws_token") or ""),
+)
 
 # GamesAI hub 的常驻 peer 连接：由 lifespan 启动 / 停止，供 /api/ai/* 使用。
 from ai_peer import GamesAIPeer  # noqa: E402
@@ -79,25 +110,40 @@ _SERVER_TPS_CACHE: dict = {
 
 
 async def _handle_report_tps(data) -> dict:
-    """处理 MCDR 主动上报的 TPS/MSPT/玩家上限（每 tps_report_interval 秒一次，默认 5 分钟）。"""
-    if isinstance(data, dict):
-        _SERVER_TPS_CACHE["tps"] = data.get("tps")
-        _SERVER_TPS_CACHE["mspt"] = data.get("mspt")
-        _SERVER_TPS_CACHE["healthy"] = data.get("healthy")
-        _SERVER_TPS_CACHE["max"] = data.get("max")
-        _SERVER_TPS_CACHE["updated_at"] = datetime.datetime.now().isoformat(timespec="seconds")
-        print(
-            f"[server-status] MCDR 上报 TPS={data.get('tps')} MSPT={data.get('mspt')} "
-            f"max={data.get('max')}",
-            flush=True,
-        )
+    """处理 MCDR 主动上报的 TPS/MSPT/玩家上限（每 tps_report_interval 秒一次，默认 5 分钟）。
+
+    只接受合理范围内的数值，避免任意 WS 连接用非法类型污染公开的状态接口
+    （例如给 max 传字符串会让 /api/server/status 抛 500）。
+    """
+    if not isinstance(data, dict):
+        return {"success": False}
+
+    def _number(value, low, high):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        value = float(value)
+        return value if low <= value <= high else None
+
+    tps = _number(data.get("tps"), 0.0, 1000.0)
+    mspt = _number(data.get("mspt"), 0.0, 600000.0)
+    max_players = _number(data.get("max"), 0, 100000)
+    healthy = data.get("healthy")
+    _SERVER_TPS_CACHE["tps"] = None if tps is None else round(tps, 2)
+    _SERVER_TPS_CACHE["mspt"] = None if mspt is None else round(mspt, 2)
+    _SERVER_TPS_CACHE["healthy"] = healthy if isinstance(healthy, bool) else None
+    _SERVER_TPS_CACHE["max"] = None if max_players is None else int(max_players)
+    _SERVER_TPS_CACHE["updated_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+    print(
+        f"[server-status] MCDR 上报 TPS={_SERVER_TPS_CACHE['tps']} "
+        f"MSPT={_SERVER_TPS_CACHE['mspt']} max={_SERVER_TPS_CACHE['max']}",
+        flush=True,
+    )
     return {"success": True}
 
 
 ws_server.register("report_tps")(_handle_report_tps)
 
-# 头像存储目录、大小上限、允许的 MIME 类型。
-AVATAR_DIR = PROJECT_ROOT / "data" / "avatar"
+# 头像大小上限、允许的 MIME 类型（目录统一由 upload_store 定义）。
 MAX_AVATAR_SIZE = 2 * 1024 * 1024  # 2MB
 AVATAR_CONTENT_TYPES = {
     "image/jpeg": ".jpg",
@@ -107,8 +153,7 @@ AVATAR_CONTENT_TYPES = {
     "image/vnd.microsoft.icon": ".ico",
 }
 
-# 考试附件（图片）存储目录、大小上限、允许的 MIME 类型。
-EXAM_UPLOAD_DIR = PROJECT_ROOT / "data" / "exam_upload"
+# 考试附件（图片）大小上限、允许的 MIME 类型（目录统一由 upload_store 定义）。
 MAX_EXAM_UPLOAD_SIZE = 20 * 1024 * 1024  # 20MB
 EXAM_UPLOAD_CONTENT_TYPES = {
     "image/jpeg": ".jpg",
@@ -117,8 +162,7 @@ EXAM_UPLOAD_CONTENT_TYPES = {
     "image/gif": ".gif",
 }
 
-# 试卷附图（题目/选项图片，管理员上传）存储目录、大小上限、允许的 MIME 类型。
-EXAM_IMAGE_DIR = PROJECT_ROOT / "data" / "exam_image"
+# 试卷附图（题目/选项图片，管理员上传）大小上限、允许的 MIME 类型（目录由 upload_store 定义）。
 MAX_EXAM_IMAGE_SIZE = 5 * 1024 * 1024  # 5MB
 EXAM_IMAGE_CONTENT_TYPES = {
     "image/jpeg": ".jpg",
@@ -138,28 +182,41 @@ USERNAME_RE = re.compile(r"[a-zA-Z0-9_]+")
 # Minecraft Java 官方玩家名：3–16 位，仅英文字母、数字、下划线。
 MC_NAME_RE = re.compile(r"[a-zA-Z0-9_]{3,16}")
 
-# 邮箱验证码：内存存储 email -> {code, exp}，TTL 5 分钟。
-VERIFY_CODES = {}
+# 邮箱验证码：内存存储 email -> {code, exp}，TTL 5 分钟（有界，自动淘汰过期项）。
 CODE_TTL = 300
+VERIFY_CODES = BoundedTTLDict(max_entries=5000, default_ttl=CODE_TTL)
 
 # 同一邮箱发送验证码的冷却时间（秒）。
 SEND_COOLDOWN = 60
-_last_send_time: dict[str, float] = {}
+_last_send_time = BoundedTTLDict(max_entries=5000, default_ttl=SEND_COOLDOWN * 10)
 
-# 连续输错密码 / 验证码次数上限，达到即锁定账号。
+# 登录失败计数：15 分钟窗口内累计 5 次则临时冷却（不再写库锁定账号）。
 MAX_FAILURES = 5
-_login_failures: dict[str, dict[str, int]] = {}
+LOGIN_FAILURE_WINDOW = 15 * 60
+_login_failures = BoundedTTLDict(max_entries=5000, default_ttl=LOGIN_FAILURE_WINDOW)
+
+# 限流器：登录（IP / 账号维度）、注册邮箱验证（IP 维度）、AI 接口（uid 维度）。
+LOGIN_IP_LIMIT = 10          # 每 IP 每分钟
+LOGIN_ACCOUNT_LIMIT = 10     # 每账号每 15 分钟
+login_ip_limiter = SlidingWindowLimiter(LOGIN_IP_LIMIT, 60)
+login_account_limiter = SlidingWindowLimiter(LOGIN_ACCOUNT_LIMIT, LOGIN_FAILURE_WINDOW)
+REGISTER_EMAIL_IP_LIMIT = 10  # 每 IP 每分钟
+register_email_limiter = SlidingWindowLimiter(REGISTER_EMAIL_IP_LIMIT, 60)
 
 # 注册流程临时凭证：第一步校验邮箱验证码通过后暂存（不写数据库），
 # 第二步创建账号时消费；ticket -> {email, exp}。
-REGISTER_TICKETS: dict[str, dict] = {}
 REGISTER_TICKET_TTL = 600
+REGISTER_TICKETS = BoundedTTLDict(max_entries=5000, default_ttl=REGISTER_TICKET_TTL)
 
 # 邮箱验证码连续错误锁定：同一邮箱连续错误 5 次后锁定 1 小时。
 CODE_MAX_FAILURES = 5
 CODE_LOCK_SECONDS = 3600
-_code_failures: dict[str, int] = {}
-_code_locked_until: dict[str, float] = {}
+_code_failures = BoundedTTLDict(max_entries=5000, default_ttl=CODE_LOCK_SECONDS)
+_code_locked_until = BoundedTTLDict(max_entries=5000, default_ttl=CODE_LOCK_SECONDS)
+
+# 会话 Cookie：24 小时绝对有效期（服务端可通过 token_version 立即吊销）。
+AUTH_TOKEN_TTL = 24 * 3600
+AUTH_COOKIE_MAX_AGE = AUTH_TOKEN_TTL
 
 
 def _config() -> dict:
@@ -167,7 +224,13 @@ def _config() -> dict:
 
 
 def _token_secret() -> str:
-    return _config().get("token_secret") or "whs_dev_secret"
+    """HMAC 签名密钥；缺失时直接失败（不再回退到硬编码默认值）。"""
+    secret = str(_config().get("token_secret") or "")
+    if not secret:
+        raise RuntimeError(
+            "config.json 缺少 token_secret：请写入至少 32 字节的随机值后再启动"
+        )
+    return secret
 
 
 def _b64url(data: bytes) -> str:
@@ -179,10 +242,14 @@ def _b64url_decode(s: str) -> bytes:
     return base64.urlsafe_b64decode(s + pad)
 
 
-def create_token(uid: int, ttl: int = 7 * 24 * 3600) -> str:
-    """签发一个轻量 HMAC-SHA256 令牌（JWT 风格，无第三方依赖）。"""
+def create_token(uid: int, version: int = 0, ttl: int = AUTH_TOKEN_TTL) -> str:
+    """签发一个轻量 HMAC-SHA256 令牌（JWT 风格，无第三方依赖）。
+
+    ``version`` 对应用户的 ``token_version``：改密 / 重置 / 登出时递增，
+    使已签发的旧令牌立即失效。
+    """
     header = {"alg": "HS256", "typ": "JWT"}
-    payload = {"uid": uid, "exp": int(time.time()) + ttl}
+    payload = {"uid": int(uid), "exp": int(time.time()) + int(ttl), "v": int(version)}
     h = _b64url(json.dumps(header, separators=(",", ":")).encode())
     p = _b64url(json.dumps(payload, separators=(",", ":")).encode())
     sig = hmac.new(_token_secret().encode(), f"{h}.{p}".encode(), hashlib.sha256).digest()
@@ -204,15 +271,115 @@ def verify_token(token: str) -> dict | None:
         return None
 
 
+def _token_version(user: dict | None) -> int:
+    """用户当前的会话版本号（缺列/异常时按 0 处理）。"""
+    try:
+        return int((user or {}).get("token_version") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def bump_token_version(uid: int) -> int:
+    """递增会话版本，使该用户所有已签发令牌立即失效；返回新版本号。"""
+    user = user_db.get_user(uid=uid)
+    if user is None:
+        return 0
+    version = _token_version(user) + 1
+    user_db.set_token_version(uid, version)
+    return version
+
+
+# ---------------------------------------------------------------------------
+# 登录会话 Cookie（HttpOnly，避免 XSS 读取凭据）
+# ---------------------------------------------------------------------------
+
+
+def _auth_config() -> dict:
+    raw = _config().get("auth")
+    return raw if isinstance(raw, dict) else {}
+
+
+def _cookie_secure(request: Request | None) -> bool:
+    """Cookie 是否带 Secure：默认按请求 scheme 自动判断（反代看 X-Forwarded-Proto）。"""
+    configured = _auth_config().get("cookie_secure")
+    if configured is None or str(configured).strip().lower() == "auto":
+        return request_is_https(request) if request is not None else True
+    return parse_bool(configured, True)
+
+
+def set_auth_cookies(response, user: dict, request: Request | None = None) -> None:
+    """写入会话 Cookie（HttpOnly 令牌 + 可读 CSRF 令牌）。"""
+    token = create_token(int(user["uid"]), _token_version(user))
+    csrf = secrets.token_urlsafe(24)
+    secure = _cookie_secure(request)
+    response.set_cookie(
+        TOKEN_COOKIE, token, max_age=AUTH_COOKIE_MAX_AGE, path="/",
+        httponly=True, samesite="lax", secure=secure,
+    )
+    response.set_cookie(
+        CSRF_COOKIE, csrf, max_age=AUTH_COOKIE_MAX_AGE, path="/",
+        httponly=False, samesite="lax", secure=secure,
+    )
+
+
+def clear_auth_cookies(response) -> None:
+    """清除会话 Cookie（登出 / 注销）。"""
+    response.delete_cookie(TOKEN_COOKIE, path="/")
+    response.delete_cookie(CSRF_COOKIE, path="/")
+
+
+def _csrf_valid(request: Request) -> bool:
+    """双提交 CSRF 校验：请求头必须与可读 Cookie 一致。"""
+    cookie = request.cookies.get(CSRF_COOKIE) or ""
+    header = request.headers.get(CSRF_HEADER) or ""
+    if not cookie or not header:
+        return False
+    return hmac.compare_digest(cookie, header)
+
+
+# scrypt 参数（stdlib，无第三方依赖）：16 MiB 内存，单次登录数十毫秒
+SCRYPT_N = 2 ** 14
+SCRYPT_R = 8
+SCRYPT_P = 1
+SCRYPT_DKLEN = 32
+SCRYPT_MAXMEM = 64 * 1024 * 1024
+
+
 def _hash_password(client_hash: str) -> str:
-    """给前端传来的 sha256 哈希加盐，返回 "<salt>$<salted_hash>"。"""
-    salt = secrets.token_hex(16)
-    final = hashlib.sha256(f"{salt}{client_hash}".encode()).hexdigest()
-    return f"{salt}${final}"
+    """用 scrypt 存储前端传来的 sha256 哈希，格式 ``scrypt$N$r$p$salt$hash``。"""
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(
+        str(client_hash).encode("utf-8"),
+        salt=salt,
+        n=SCRYPT_N,
+        r=SCRYPT_R,
+        p=SCRYPT_P,
+        dklen=SCRYPT_DKLEN,
+        maxmem=SCRYPT_MAXMEM,
+    )
+    return f"scrypt${SCRYPT_N}${SCRYPT_R}${SCRYPT_P}${_b64url(salt)}${_b64url(digest)}"
 
 
 def _verify_password(stored: str, client_hash: str) -> bool:
-    """校验加盐后的密码。stored 形如 "<salt>$<hash>"。"""
+    """校验密码；兼容旧 ``<salt>$<sha256>`` 格式（登录成功后由调用方透明升级）。"""
+    stored = str(stored or "")
+    if stored.startswith("scrypt$"):
+        try:
+            _, raw_n, raw_r, raw_p, raw_salt, raw_hash = stored.split("$")
+            salt = _b64url_decode(raw_salt)
+            expected = _b64url_decode(raw_hash)
+            actual = hashlib.scrypt(
+                str(client_hash).encode("utf-8"),
+                salt=salt,
+                n=int(raw_n),
+                r=int(raw_r),
+                p=int(raw_p),
+                dklen=len(expected),
+                maxmem=SCRYPT_MAXMEM,
+            )
+        except Exception:
+            return False
+        return hmac.compare_digest(actual, expected)
     try:
         salt, expected = stored.split("$", 1)
     except ValueError:
@@ -221,9 +388,14 @@ def _verify_password(stored: str, client_hash: str) -> bool:
     return hmac.compare_digest(actual, expected)
 
 
+def _password_needs_rehash(stored: str) -> bool:
+    """旧格式（非 scrypt）需要在登录成功后透明升级为 scrypt。"""
+    return not str(stored or "").startswith("scrypt$")
+
+
 def _public_user(user: dict) -> dict:
-    """去除 password 哈希，只返回可对外暴露的字段。"""
-    return {k: v for k, v in user.items() if k != "password"}
+    """去除密码哈希等仅服务端使用的字段，只返回可对外暴露的内容。"""
+    return {k: v for k, v in user.items() if k not in ("password", "token_version")}
 
 
 def _find_by_identifier(identifier: str):
@@ -268,24 +440,54 @@ def check_user_active(user: dict | None) -> str | None:
     return None
 
 
-def get_current_user(authorization: str = Header(None)):
-    """FastAPI 依赖：从 Authorization: Bearer <token> 解析当前登录用户；未登录返回 None。
+def can_manage_user(actor: dict | None, target_uid: int) -> bool:
+    """操作者是否有权管理目标用户：本人，或权限**严格高于**目标。
+
+    统一了「本人或管理员」的判定，避免 permission=3 的管理员操作 owner
+    或其他同级管理员（C-2 / M-14）。
+    """
+    if not actor:
+        return False
+    if int(actor["uid"]) == int(target_uid):
+        return True
+    target = user_db.get_user(uid=int(target_uid))
+    if target is None:
+        return False
+    return int(actor.get("permission") or 0) > int(target.get("permission") or 0)
+
+
+def get_current_user(request: Request, authorization: str = Header(None)):
+    """FastAPI 依赖：解析当前登录用户；未登录返回 None。
+
+    优先使用 ``Authorization: Bearer``（脚本 / API 客户端），否则回退到
+    HttpOnly 会话 Cookie（浏览器）。两种方式都会校验 ``token_version``，
+    因此改密 / 重置密码 / 登出后旧令牌立即失效。
 
     被封禁 / 锁定的账号在此统一拒绝（抛 UserNotActiveError -> 403 错误码），
     因此所有 ``Depends(get_current_user)`` 的受保护接口都会拦截。
     """
-    if not authorization or not authorization.startswith("Bearer "):
-        return None
-    payload = verify_token(authorization[7:])
-    if payload is None:
-        return None
-    user = user_db.get_user(uid=payload.get("uid"))
-    if user is None:
-        return None
-    err = check_user_active(user)
-    if err:
-        raise UserNotActiveError(err)
-    return user
+    # 支持 Bearer（脚本 / API 客户端）与 HttpOnly Cookie（浏览器）两种方式：
+    # 先试 Bearer，无效再回退 Cookie（前端组件里遗留的占位头不会导致 401）。
+    candidates = []
+    if authorization and authorization.startswith("Bearer "):
+        candidates.append(authorization[7:].strip())
+    candidates.append(request.cookies.get(TOKEN_COOKIE) or "")
+    for token in candidates:
+        if not token:
+            continue
+        payload = verify_token(token)
+        if payload is None:
+            continue
+        user = user_db.get_user(uid=payload.get("uid"))
+        if user is None:
+            continue
+        if int(payload.get("v") or 0) != _token_version(user):
+            continue
+        err = check_user_active(user)
+        if err:
+            raise UserNotActiveError(err)
+        return user
+    return None
 
 
 def _verify_hcaptcha_sync(response: str) -> bool:
@@ -341,8 +543,14 @@ def _send_email(to: str, subject: str, body: str, locale: str = "zh") -> bool:
         print("[smtp] 连接成功（greeting 已读取）", flush=True)
         if username:
             print("[smtp] 登录中 ...", flush=True)
-            server.login(username, password)
-            print("[smtp] 登录成功", flush=True)
+            try:
+                server.login(username, password)
+            except smtplib.SMTPNotSupportedError:
+                # 本地调试 SMTP（如 SMTP/mail_server.py）不提供 AUTH 扩展：
+                # 继续匿名发送即可，避免把「没有登录能力」当成发送失败。
+                print("[smtp] 服务器不支持 AUTH，跳过登录（按匿名发送）", flush=True)
+            else:
+                print("[smtp] 登录成功", flush=True)
         print(f"[smtp] 发送到 {to} ...", flush=True)
         server.send_message(msg)
         print("[smtp] 已发送", flush=True)
@@ -364,20 +572,25 @@ def _send_email(to: str, subject: str, body: str, locale: str = "zh") -> bool:
 
 
 def _record_failure(uid: int, kind: str) -> bool:
-    """记录一次登录失败；达到 MAX_FAILURES 则锁定账号并返回 True。"""
-    key = str(uid)
-    entry = _login_failures.setdefault(key, {"password": 0, "code": 0})
-    entry[kind] += 1
-    if entry[kind] >= MAX_FAILURES:
-        user_db.set_locked(uid, True)
-        entry[kind] = 0
-        return True
-    return False
+    """记录一次登录失败；窗口内达到上限返回 True（调用方按 429 处理）。
+
+    不再写库锁定账号：锁定只能由管理员主动设置，避免攻击者用 5 次错密码
+    锁死任意账号（账号锁定 DoS）。
+    """
+    key = f"{uid}:{kind}"
+    now = time.time()
+    entry = _login_failures.get(key) or {"count": 0, "first": now}
+    if now - float(entry.get("first") or now) > LOGIN_FAILURE_WINDOW:
+        entry = {"count": 0, "first": now}
+    entry["count"] = int(entry.get("count") or 0) + 1
+    _login_failures.set(key, entry, ttl=LOGIN_FAILURE_WINDOW)
+    return entry["count"] >= MAX_FAILURES
 
 
 def _clear_failures(uid: int) -> None:
     """登录成功后清零该账号的失败计数。"""
-    _login_failures.pop(str(uid), None)
+    for kind in ("password", "code"):
+        _login_failures.pop(f"{uid}:{kind}", None)
 
 
 # 汇总双语错误消息（数据库错误 + 后端错误）。
@@ -840,6 +1053,86 @@ ERROR_MESSAGES = {
         "zh": "AI 请求失败，请稍后再试",
         "en": "The AI request failed, please try again later",
     },
+    "ai_rate_limited": {
+        "zh": "AI 提问过于频繁（每分钟最多 3 次），请稍后再试",
+        "en": "You are asking too frequently (max 3 per minute); please try again shortly",
+    },
+    "payload_too_large": {
+        "zh": "请求体过大",
+        "en": "Request body too large",
+    },
+    "csrf_invalid": {
+        "zh": "请求校验失败，请刷新页面后重试",
+        "en": "Request verification failed; please refresh the page and try again",
+    },
+    "login_rate_limited": {
+        "zh": "尝试次数过多，请稍后再试",
+        "en": "Too many attempts; please try again later",
+    },
+    "register_rate_limited": {
+        "zh": "请求过于频繁，请稍后再试",
+        "en": "Too many requests; please try again later",
+    },
+    "exam_verify_pending": {
+        "zh": "游戏账号正在等待管理员复核，通过后才能继续考试",
+        "en": "Your game account is awaiting administrator review; you can continue the exam after approval",
+    },
+    "exam_verify_rejected": {
+        "zh": "游戏账号复核未通过，请修改后重新提交",
+        "en": "Your game account review was rejected; please update it and submit again",
+    },
+    "player_name_not_premium": {
+        "zh": "该游戏名不是有效的正版账号名，请检查后重试",
+        "en": "That game name is not a valid premium account name; please check and try again",
+    },
+    "player_name_verify_unavailable": {
+        "zh": "暂时无法向 Mojang 验证该正版名，请稍后重试",
+        "en": "Could not verify that premium name with Mojang right now; please try again later",
+    },
+    "alt_quota_exceeded": {
+        "zh": "今年新建小号次数已用完（每年最多 2 个）",
+        "en": "You have used up this year's alt account quota (max 2 per year)",
+    },
+    "upload_quota_exceeded": {
+        "zh": "上传空间已满（总计最多 10GiB），请到设置中删除不需要的文件",
+        "en": "Upload space is full (10GiB total); delete unneeded files in settings",
+    },
+    "upload_monthly_quota_exceeded": {
+        "zh": "本月上传额度已用完（每月最多 1GiB），请下月再试或删除旧文件",
+        "en": "This month's upload quota is used up (1GiB per month); delete old files or try next month",
+    },
+    "upload_not_found": {
+        "zh": "文件不存在或已被删除",
+        "en": "The file does not exist or has been deleted",
+    },
+    "exam_verification_not_found": {
+        "zh": "该复核申请不存在",
+        "en": "The verification request does not exist",
+    },
+    "exam_verification_invalid": {
+        "zh": "复核参数无效",
+        "en": "Invalid verification parameters",
+    },
+    "exam_answer_locked": {
+        "zh": "该题已提交，不能重复作答",
+        "en": "This question has already been submitted and cannot be answered again",
+    },
+    "exam_attachment_limit": {
+        "zh": "本题附件数量已达上限",
+        "en": "This question has reached its attachment limit",
+    },
+    "exam_objective_locked": {
+        "zh": "客观题由系统自动判分，不允许人工改分",
+        "en": "Objective questions are auto-graded and cannot be changed manually",
+    },
+    "exam_answer_required": {
+        "zh": "该主观题尚未作答，不能改分",
+        "en": "This subjective question has no answer yet and cannot be graded",
+    },
+    "exam_score_out_of_range": {
+        "zh": "分数超出允许范围（0 ~ 剩余可给分数）",
+        "en": "The score is outside the allowed range (0 to the remaining points)",
+    },
 }
 
 # 错误码 -> HTTP 状态码。
@@ -913,6 +1206,7 @@ ERROR_STATUS: dict[str, int] = {
     "wiki_slug_invalid": 400,
     "wiki_lang_invalid": 400,
     "wiki_slug_exists": 409,
+    "wiki_slug_reserved": 400,
     "wiki_content_empty": 400,
     "wiki_content_too_large": 413,
     "wiki_revision_conflict": 409,
@@ -972,6 +1266,26 @@ ERROR_STATUS: dict[str, int] = {
     "ai_cancelled": 400,
     "ai_internal": 500,
     "ai_failed": 500,
+    "ai_rate_limited": 429,
+    "payload_too_large": 413,
+    "csrf_invalid": 403,
+    "login_rate_limited": 429,
+    "register_rate_limited": 429,
+    "exam_verify_pending": 403,
+    "exam_verify_rejected": 403,
+    "player_name_not_premium": 400,
+    "player_name_verify_unavailable": 503,
+    "alt_quota_exceeded": 429,
+    "upload_quota_exceeded": 413,
+    "upload_monthly_quota_exceeded": 429,
+    "upload_not_found": 404,
+    "exam_verification_not_found": 404,
+    "exam_verification_invalid": 400,
+    "exam_answer_locked": 409,
+    "exam_attachment_limit": 400,
+    "exam_objective_locked": 403,
+    "exam_answer_required": 400,
+    "exam_score_out_of_range": 400,
 }
 
 # 未收录错误码时的兜底双语消息。
@@ -989,20 +1303,50 @@ def _error_response(code: str, status: int) -> JSONResponse:
     )
 
 
+def _validate_startup_config() -> None:
+    """启动前校验关键配置：缺失时明确失败，而不是静默降级到不安全的默认值。"""
+    secret = str(_config().get("token_secret") or "")
+    if len(secret) < 32:
+        raise RuntimeError(
+            "config.json 的 token_secret 缺失或过短（至少 32 字符）："
+            "请在 data/config.json 写入强随机值后再启动"
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 记录主事件循环引用：供线程池中的同步端点经 run_coroutine_threadsafe 调用 WS 命令服务
     global MAIN_LOOP
+    _validate_startup_config()
     MAIN_LOOP = asyncio.get_running_loop()
-    user_db.connect()
-    user_info_db.connect()
-    message_db.connect()
-    exam_db.connect()
-    wiki_db.connect()
-    feedback_db.connect()
-    AVATAR_DIR.mkdir(parents=True, exist_ok=True)
-    EXAM_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    EXAM_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    for database in (
+        user_db,
+        user_info_db,
+        message_db,
+        exam_db,
+        wiki_db,
+        feedback_db,
+        upload_db,
+    ):
+        database.connect()
+    for directory in (
+        AVATAR_DIR,
+        EXAM_UPLOAD_DIR,
+        EXAM_IMAGE_DIR,
+        WIKI_UPLOAD_DIR,
+        MARKDOWN_UPLOAD_DIR,
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    # 把功能上线前已存在、且能确定归属的文件补登记到上传台账（幂等）
+    try:
+        from upload_store import backfill_from_known_files
+
+        backfilled = backfill_from_known_files()
+        if backfilled:
+            print(f"[upload] 已为 {backfilled} 个历史文件补登记上传台账", flush=True)
+    except Exception as exc:  # noqa: BLE001 - 补登记失败不应阻断启动
+        print(f"[upload] 历史文件补登记失败：{type(exc).__name__}: {exc}", flush=True)
 
     # 轨交路线图数据是运行时文件（不入库），首次启动时用种子创建；
     # 文件完全损坏时备份坏文件并重建，绝不让一个数据文件拖垮整个网站启动
@@ -1015,50 +1359,70 @@ async def lifespan(app: FastAPI):
     except Exception as exc:  # noqa: BLE001 - 启动阶段任何异常都不应阻断其他接口
         print(f"[transit] 初始化失败，轨交接口将返回 503：{exc}", flush=True)
 
-    # 启动 MCDR 插件通信的 WS 命令服务（仅监听环回地址，端口来自 config.json 的 ws_port）
+    # 启动 MCDR 插件通信的 WS 命令服务（仅监听环回地址，端口与 token 来自 config.json）
     await ws_server.start()
     ws_serve_task = asyncio.create_task(ws_server.wait_until_closed())
 
-    # 启动 GamesAI peer（后端常驻连接，浏览器不直连 hub）
-    await ai_peer.start()
+    # 启动 GamesAI peer：配置异常不应拖垮整站（AI 单独降级）
+    try:
+        await ai_peer.start()
+    except Exception as exc:  # noqa: BLE001 - AI 是附加能力
+        print(f"[gamesai] 启动失败，AI 功能不可用：{type(exc).__name__}: {exc}", flush=True)
 
     yield
 
-    await ai_peer.stop()
+    try:
+        await ai_peer.stop()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[gamesai] 停止时出错：{type(exc).__name__}: {exc}", flush=True)
     await ws_server.stop()
     if ws_serve_task:
         await ws_serve_task
-    user_db.close()
-    user_info_db.close()
-    message_db.close()
-    exam_db.close()
-    wiki_db.close()
-    feedback_db.close()
+    for database in (
+        user_db,
+        user_info_db,
+        message_db,
+        exam_db,
+        wiki_db,
+        feedback_db,
+        upload_db,
+    ):
+        database.close()
 
 
-app = FastAPI(lifespan=lifespan)
+# 生产环境默认关闭 API 文档（/docs、/redoc、/openapi.json）；需要时设 WHS_ENABLE_DOCS=1
+_DOCS_ENABLED = parse_bool(os.environ.get("WHS_ENABLE_DOCS"), False)
+app = FastAPI(
+    lifespan=lifespan,
+    docs_url="/docs" if _DOCS_ENABLED else None,
+    redoc_url="/redoc" if _DOCS_ENABLED else None,
+    openapi_url="/openapi.json" if _DOCS_ENABLED else None,
+)
 
-# 轨交写接口的请求体上限：防止超大 JSON 直接把内存和版本库撑爆
-_TRANSIT_BODY_LIMIT = 16 * 1024 * 1024
+# 请求体上限：在接收层边收边计数，防止未认证的超大/分块请求把内存和临时盘撑满。
+# 必须加在业务中间件之前，FastAPI 才能在任何依赖解析（含鉴权）前就被截断。
+app.add_middleware(BodyLimitMiddleware)
 
 
 @app.middleware("http")
-async def limit_transit_body(request: Request, call_next):
-    if request.method in ("POST", "PUT", "PATCH") and request.url.path.startswith("/api/map/transit"):
-        length = request.headers.get("content-length")
-        try:
-            too_large = bool(length) and int(length) > _TRANSIT_BODY_LIMIT
-        except ValueError:
-            too_large = True
-        if too_large:
-            return JSONResponse(
-                status_code=413,
-                content={
-                    "code": "transit_invalid",
-                    "message": {"zh": "请求体过大，请精简数据后重试", "en": "Request body too large"},
-                },
-            )
-    return await call_next(request)
+async def security_middleware(request: Request, call_next):
+    """CSRF 双提交校验 + 安全响应头。"""
+    if (
+        is_unsafe_method(request.method)
+        and not csrf_exempt(request.url.path)
+        and request.cookies.get(TOKEN_COOKIE)
+        and not _csrf_valid(request)
+    ):
+        return _error_response("csrf_invalid", 403)
+    response = await call_next(request)
+    apply_security_headers(response)
+    return response
+
+
+@app.exception_handler(UploadError)
+async def upload_error_handler(request: Request, exc: UploadError):
+    """上传配额类错误 → 结构化双语响应。"""
+    return _error_response(exc.code, ERROR_STATUS.get(exc.code, 400))
 
 
 @app.exception_handler(UserDatabaseError)
@@ -1379,8 +1743,16 @@ def _exam_question_public(qid: int, q: dict) -> dict:
 
 def _apply_exam_pass(uid: int) -> str | None:
     """及格处理：注入 player_name + 权限升级（仅 <2 时）+ 标记 passed。
-    成功返回 None；失败返回错误码（exam_profile_incomplete / player_name_invalid / player_name_exists）。"""
+
+    仅当玩家名通过管理员复核（verify_status == "approved"）时才允许提权与加白；
+    成功返回 None；失败返回错误码。
+    """
     profile = exam_db.get_profile(uid) or {}
+    status = str(profile.get("verify_status") or "")
+    if status == "rejected":
+        return "exam_verify_rejected"
+    if status != "approved":
+        return "exam_verify_pending"
     pname = (profile.get("player_name") or "").strip()
     if not pname:
         return "exam_profile_incomplete"

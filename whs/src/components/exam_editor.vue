@@ -338,9 +338,12 @@ function toServer() {
           .filter(Boolean)
         if (ans.length) item.answer = ans
       }
-      if (q.allow_upload) item.allow_upload = true
     } else if (typeof q.answer === 'string' && q.answer.trim()) {
       item.answer = q.answer.trim()
+    }
+    // 图片附件开关：填空题与主观题都可开启
+    if ((q.type === 'fill_blank' || q.type === 'subjective') && q.allow_upload) {
+      item.allow_upload = true
     }
     questions[q.id] = item
   }
@@ -591,6 +594,10 @@ onMounted(fetchConfig)
               rows="2"
               :placeholder="t('admin.examConfigAnswerPlaceholder')"
             ></textarea>
+
+            <label class="inline-label">
+              <input v-model="q.allow_upload" type="checkbox" /> {{ t('admin.examConfigAllowUpload') }}
+            </label>
           </template>
         </div>
       </div>

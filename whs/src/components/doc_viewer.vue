@@ -1,8 +1,9 @@
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import mammoth from 'mammoth'
 import { X, FileText, Download } from 'lucide-vue-next'
+import { sanitizeHtml, safeDocumentUrl } from '../composables/sanitizeHtml'
 
 // 可复用组件：悬浮窗浏览 .docx 试卷文档（mammoth 前端解析渲染，自托管无需外部服务）
 const props = defineProps({
@@ -16,15 +17,20 @@ const loading = ref(true)
 const loadError = ref('')
 const html = ref('')
 
+// 只允许同源相对路径或 https：阻断 javascript: 等协议
+const docUrl = computed(() => safeDocumentUrl(props.url))
+
 async function loadDoc() {
   loading.value = true
   loadError.value = ''
   try {
-    const res = await fetch(props.url)
+    if (!docUrl.value) throw new Error('invalid document url')
+    const res = await fetch(docUrl.value)
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const buffer = await res.arrayBuffer()
     const result = await mammoth.convertToHtml({ arrayBuffer: buffer })
-    html.value = result.value
+    // mammoth 只转义字符、不校验 URL/属性，必须白名单消毒后再 v-html
+    html.value = sanitizeHtml(result.value)
   } catch (e) {
     console.warn(e)
     loadError.value = t('exam.docLoadFailed')
@@ -45,7 +51,7 @@ onMounted(loadDoc)
           {{ title || t('exam.docTitle') }}
         </h3>
         <div class="doc-actions">
-          <a class="doc-download" :href="url" :download="title || 'document.docx'">
+          <a v-if="docUrl" class="doc-download" :href="docUrl" :download="title || 'document.docx'">
             <Download :size="16" /> {{ t('exam.docDownload') }}
           </a>
           <button type="button" class="doc-close" :aria-label="t('message.close')" @click="emit('close')">

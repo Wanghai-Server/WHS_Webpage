@@ -450,6 +450,63 @@ function cGoPage(p) {
   fetchCandidates()
 }
 
+// ------------------------------------------------------------------
+// 账号复核（H-9）：待复核 / 已拒绝的玩家名
+// ------------------------------------------------------------------
+const verifications = ref([])
+const vTotal = ref(0)
+const vLoading = ref(false)
+const vBusyUid = ref(null)
+
+async function fetchVerifications() {
+  vLoading.value = true
+  try {
+    const res = await fetch('/api/admin/exam/verifications?page=1&page_size=100', {
+      headers: authHeaders(),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (res.ok) {
+      verifications.value = data.verifications || []
+      vTotal.value = data.total || 0
+    } else {
+      showTip('error', localMessage(data))
+    }
+  } catch (e) {
+    showTip('error', t('auth.request_failed'))
+    console.warn(e)
+  } finally {
+    vLoading.value = false
+  }
+}
+
+async function decideVerification(v, action) {
+  if (vBusyUid.value !== null) return
+  vBusyUid.value = v.uid
+  try {
+    const res = await fetch(`/api/admin/exam/verifications/${v.uid}`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ action }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (res.ok) {
+      showTip(
+        'info',
+        action === 'approve' ? t('admin.examVerifyApproved') : t('admin.examVerifyRejectedDone')
+      )
+      await fetchVerifications()
+      fetchCandidates()
+    } else {
+      showTip('error', localMessage(data))
+    }
+  } catch (e) {
+    showTip('error', t('auth.request_failed'))
+    console.warn(e)
+  } finally {
+    vBusyUid.value = null
+  }
+}
+
 async function deleteAnswers(c) {
   if (busyUid.value !== null) return
   busyUid.value = c.uid
@@ -476,18 +533,23 @@ async function deleteAnswers(c) {
 const sheet = ref(null)
 const sheetLoading = ref(false)
 
+async function loadAnswerSheet(uid) {
+  const res = await fetch(`/api/admin/exam/answers/${uid}`, { headers: authHeaders() })
+  const data = await res.json().catch(() => ({}))
+  if (res.ok) {
+    sheet.value = data
+    return true
+  }
+  showTip('error', localMessage(data))
+  return false
+}
+
 async function openAnswerSheet(c) {
   showAnswerSheet.value = true
   sheetLoading.value = true
   sheet.value = null
   try {
-    const res = await fetch(`/api/admin/exam/answers/${c.uid}`, { headers: authHeaders() })
-    const data = await res.json().catch(() => ({}))
-    if (res.ok) {
-      sheet.value = data
-    } else {
-      showTip('error', localMessage(data))
-    }
+    await loadAnswerSheet(c.uid)
   } finally {
     sheetLoading.value = false
   }
@@ -500,17 +562,10 @@ const sheetQuestionIds = computed(() => {
     .sort((a, b) => a - b)
 })
 
-function onSheetScoreSaved(payload) {
-  // 刷新总分与通过状态
+async function onSheetScoreSaved() {
+  // 改分后总分与其它主观题的剩余可给分都会变化，重新拉取答题卡
   if (!sheet.value) return
-  const answered = sheet.value.answers
-  sheet.value.obtained_score = sheetQuestionIds.value.reduce(
-    (sum, qid) => sum + (answered[qid].obtained_score || 0),
-    0
-  )
-  if (payload && typeof payload.passed === 'boolean') {
-    sheet.value.profile = { ...(sheet.value.profile || {}), passed: payload.passed }
-  }
+  await loadAnswerSheet(sheet.value.uid)
 }
 
 // ------------------------------------------------------------------
@@ -698,6 +753,7 @@ function openUserPanel() {
 
 function openExamPanel() {
   showExamPanel.value = true
+  fetchVerifications()
   if (candidates.value.length === 0) fetchCandidates()
 }
 
@@ -896,6 +952,57 @@ onUnmounted(() => {
             </header>
 
             <div class="panel-body">
+              <!-- 账号复核（H-9）：等待 / 已拒绝的玩家名 -->
+              <div class="verify-section">
+                <div class="verify-section-head">
+                  <span class="verify-section-title">{{ t('admin.examVerifyTitle') }}</span>
+                  <span v-if="vTotal" class="verify-count">{{ vTotal }}</span>
+                </div>
+                <div v-if="vLoading" class="verify-empty"><span class="spinner"></span>{{ t('admin.loading') }}</div>
+                <div v-else-if="verifications.length === 0" class="verify-empty">{{ t('admin.examVerifyEmpty') }}</div>
+                <ul v-else class="verify-list">
+                  <li v-for="v in verifications" :key="v.uid" class="verify-item">
+                    <div class="verify-info">
+                      <span class="verify-name">
+                        {{ v.username }}
+                        <span v-if="v.player_name" class="pname">· {{ v.player_name }}</span>
+                        <span class="verify-status" :class="v.verify_status">
+                          {{ v.verify_status === 'rejected' ? t('admin.examVerifyRejected') : t('admin.examVerifyPending') }}
+                        </span>
+                      </span>
+                      <span class="verify-meta">
+                        UID: {{ v.uid }} ·
+                        {{ v.is_premium === 'premium' ? t('exam.premiumYes') : t('exam.premiumNo') }} ·
+                        {{ t('admin.examVerifySubmitted', { time: formatTime(v.submitted_at) }) }}
+                      </span>
+                      <span v-if="v.verify_note" class="verify-note">{{ v.verify_note }}</span>
+                    </div>
+                    <div class="verify-actions">
+                      <button
+                        type="button"
+                        class="verify-btn approve"
+                        :disabled="vBusyUid !== null"
+                        @click="decideVerification(v, 'approve')"
+                      >
+                        <span v-if="vBusyUid === v.uid" class="spinner"></span>
+                        <CircleCheck v-else :size="15" />
+                        {{ t('admin.examVerifyApprove') }}
+                      </button>
+                      <button
+                        type="button"
+                        class="verify-btn reject"
+                        :disabled="vBusyUid !== null"
+                        @click="decideVerification(v, 'reject')"
+                      >
+                        <Ban :size="15" />
+                        {{ t('admin.examVerifyReject') }}
+                      </button>
+                    </div>
+                  </li>
+                </ul>
+              </div>
+
+              <div class="candidate-title">{{ t('admin.examCandidatesTitle') }}</div>
               <div v-if="cLoading" class="table-empty"><span class="spinner"></span>{{ t('admin.loading') }}</div>
               <div v-else-if="candidates.length === 0" class="table-empty">{{ t('admin.examNoCandidates') }}</div>
               <div v-else class="table-scroll">
@@ -992,6 +1099,9 @@ onUnmounted(() => {
                     :review-uid="sheet.uid"
                     :review-score="sheet.answers[qid].obtained_score"
                     :review-attachment="sheet.answers[qid].attachment || []"
+                    :review-subjective="sheet.answers[qid].subjective === true"
+                    :review-gradable="sheet.answers[qid].gradable === true"
+                    :review-max="sheet.answers[qid].max_score"
                     @score-saved="onSheetScoreSaved"
                   />
                 </div>
@@ -1370,6 +1480,151 @@ onUnmounted(() => {
   padding: 32px 0;
   text-align: center;
   color: var(--links-color);
+}
+
+/* 账号复核（H-9） */
+.verify-section {
+  margin-bottom: 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.verify-section-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.verify-section-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-color);
+}
+
+.verify-count {
+  min-width: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: rgba(235, 170, 40, 0.15);
+  color: #ebaa28;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 20px;
+  text-align: center;
+}
+
+.verify-empty {
+  padding: 8px 0;
+  font-size: 13px;
+  color: var(--links-color);
+}
+
+.verify-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.verify-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--float-bg);
+  flex-wrap: wrap;
+}
+
+.verify-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.verify-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-color);
+}
+
+.verify-status {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.15);
+  color: #f59e0b;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.verify-status.rejected {
+  background: rgba(229, 72, 77, 0.12);
+  color: #e5484d;
+}
+
+.verify-meta {
+  font-size: 12px;
+  color: var(--links-color);
+}
+
+.verify-note {
+  font-size: 12px;
+  color: var(--links-color);
+  font-style: italic;
+  word-break: break-word;
+}
+
+.verify-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.verify-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.verify-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.verify-btn.approve {
+  background: rgba(46, 158, 91, 0.14);
+  border-color: rgba(46, 158, 91, 0.35);
+  color: #2e9e5b;
+}
+
+.verify-btn.reject {
+  background: transparent;
+  border-color: rgba(229, 72, 77, 0.35);
+  color: #e5484d;
+}
+
+.candidate-title {
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-color);
 }
 
 .table-scroll {

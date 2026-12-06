@@ -11,7 +11,7 @@
 2. 源码中 PLUGIN_METADATA 与清单逐字段一致（防止两处元数据漂移）；
 3. 插件源码语法编译；
 4. 用最小桩模块替代未入库的 whitelist_api / online_player_api 后真实导入插件，
-   检查 MCDR 入口函数与 WS 命令表（含工程指令）；
+   检查 MCDR 入口函数、DEFAULT_CONFIG（含 ws_token 默认值）与 WS 命令表（含工程指令）；
 5. 纯函数行为：`tick query` 解析（TPS/MSPT/health）、`list` 输出解析（玩家上限）；
 6. 工程桥接：signup 缺失时返回 project_unavailable；用 signup 桩验证 create / claim /
    complete / update / delete 与错误码透传；
@@ -204,6 +204,20 @@ def import_plugin():
     check(getattr(plugin, "PLUGIN_METADATA", {}).get("id") == PLUGIN_ID, "模块内 PLUGIN_METADATA.id 正确")
     for attribute in ("on_load", "on_unload", "parse_tick_query_output", "parse_list_output"):
         check(callable(getattr(plugin, attribute, None)), f"插件提供 {attribute}()")
+
+    # 配置默认值：新增 ws_token 后旧 mcdr2web.json 仍能加载（load_config_simple 会补默认值）。
+    default_config = getattr(plugin, "DEFAULT_CONFIG", None)
+    check(isinstance(default_config, dict), "插件提供 DEFAULT_CONFIG 字典")
+    if isinstance(default_config, dict):
+        check(
+            default_config.get("ws_token") == "",
+            "DEFAULT_CONFIG 含 ws_token 默认空值（旧配置无需改动即可加载）",
+        )
+        check(
+            isinstance(default_config.get("ws_host"), str)
+            and isinstance(default_config.get("ws_port"), int),
+            "DEFAULT_CONFIG 保留 ws_host / ws_port 默认值",
+        )
 
     handlers = getattr(plugin, "command_handlers", None)
     expected_commands = {

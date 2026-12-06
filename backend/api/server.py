@@ -1,5 +1,7 @@
 """服务器实时状态路由。"""
+import asyncio
 import datetime
+import threading
 import time
 
 from fastapi import APIRouter
@@ -15,6 +17,51 @@ from main import (
 )
 
 router = APIRouter()
+
+# 玩家在线判断缓存：10s TTL；容量上限避免公开接口被任意 player 参数撑大内存。
+PLAYER_ONLINE_CACHE_TTL = 10.0
+PLAYER_ONLINE_CACHE_MAX = 512
+
+_PLAYER_ONLINE_CACHE: dict[str, tuple[float, bool]] = {}
+_PLAYER_ONLINE_CACHE_LOCK = threading.Lock()
+
+
+def _read_online_cache(player: str) -> bool | None:
+    """读取玩家在线缓存；未命中或已过期返回 None。"""
+    now = time.monotonic()
+    with _PLAYER_ONLINE_CACHE_LOCK:
+        entry = _PLAYER_ONLINE_CACHE.get(player)
+        if entry is None:
+            return None
+        fetched_at, online = entry
+        if now - fetched_at >= PLAYER_ONLINE_CACHE_TTL:
+            _PLAYER_ONLINE_CACHE.pop(player, None)
+            return None
+        return online
+
+
+def _write_online_cache(player: str, online: bool) -> None:
+    """写入玩家在线缓存；容量满时先清理过期项，再淘汰最早写入项。"""
+    now = time.monotonic()
+    with _PLAYER_ONLINE_CACHE_LOCK:
+        if (
+            player not in _PLAYER_ONLINE_CACHE
+            and len(_PLAYER_ONLINE_CACHE) >= PLAYER_ONLINE_CACHE_MAX
+        ):
+            expired = [
+                name
+                for name, (fetched_at, _) in _PLAYER_ONLINE_CACHE.items()
+                if now - fetched_at >= PLAYER_ONLINE_CACHE_TTL
+            ]
+            for name in expired:
+                _PLAYER_ONLINE_CACHE.pop(name, None)
+            if len(_PLAYER_ONLINE_CACHE) >= PLAYER_ONLINE_CACHE_MAX:
+                oldest = min(
+                    _PLAYER_ONLINE_CACHE,
+                    key=lambda name: _PLAYER_ONLINE_CACHE[name][0],
+                )
+                _PLAYER_ONLINE_CACHE.pop(oldest, None)
+        _PLAYER_ONLINE_CACHE[player] = (now, online)
 
 
 @router.get("/api/server/status")
@@ -72,12 +119,19 @@ def server_status():
 
 
 @router.get("/api/server/is_online")
-def player_online(player: str = ""):
-    """判断某个玩家是否在线（预留：前端暂未使用）。"""
+async def player_online(player: str = ""):
+    """判断某个玩家是否在线（预留：前端暂未使用）。
+
+    结果按玩家缓存 10 秒；WS 查询经 ``asyncio.to_thread`` 执行，不阻塞事件循环。
+    """
     player = player.strip()
     if not player:
         return {"player": "", "online": False}
-    return {"player": player, "online": is_player_online(player)}
+    cached = _read_online_cache(player)
+    if cached is None:
+        cached = bool(await asyncio.to_thread(is_player_online, player))
+        _write_online_cache(player, cached)
+    return {"player": player, "online": cached}
 
 
 @router.get("/api/server/whitelist")

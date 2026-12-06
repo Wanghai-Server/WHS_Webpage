@@ -10,8 +10,10 @@
 2. data/ 下全部 Python 文件的语法编译；
 3. 考试配置解析 data/exam.py：合法配置规范化、非法配置被拒绝、填空答案规范化；
 4. 颜色代码剥离工具 data/main/database/text_utils.py；
-5. 五个 SQLite 数据库（users/user_info、messages、feedback、exam、wiki）
-   的真实建表与增删查改，以及维基欢迎页种子内容。
+5. 六个 SQLite 数据库（users/user_info、messages、feedback、exam、wiki、uploads）
+   的真实建表与增删查改，以及维基欢迎页种子内容；其中 users 表验证
+   ``token_version`` 列及旧库迁移，user_info 验证 ``alt_creations`` 小号创建台账，
+   upload_data.db 验证上传记录与配额统计（total_bytes / bytes_since）。
 
 隔离策略：把 basic_database.DATABASE_DIR 重定向到临时目录后再建库，
 因此不会读写仓库里的 data/database/ 真实数据（可安全重复运行）。
@@ -211,6 +213,7 @@ def check_databases() -> None:
             FeedbackDatabaseError,
         )
         from data.main.database.message_database import MessageDatabase
+        from data.main.database.upload_database import UploadDatabase
         from data.main.database.user_database import (
             EmailExistsError,
             UserDatabase,
@@ -261,6 +264,15 @@ def check_databases() -> None:
 
             user_db.set_permission(uid1, 2)
             check(user_db.get_user(uid=uid1)["permission"] == 2, "set_permission 生效")
+            check(
+                user_db.get_user(uid=uid1).get("token_version") == 0,
+                "users 表含 token_version 列且新用户默认为 0",
+            )
+            user_db.set_token_version(uid1, 3)
+            check(
+                user_db.get_user(uid=uid1).get("token_version") == 3,
+                "set_token_version 更新会话版本（旧令牌失效依据）",
+            )
             user_db.set_locked(uid1, True)
             check(bool(user_db.get_user(uid=uid1)["locked"]), "set_locked 生效")
             user_db.set_banned(uid2, True)
@@ -284,6 +296,23 @@ def check_databases() -> None:
             info_db.add_alt_account(uid1, "CI_Alt", "offline")
             check(info_db.get_alt_accounts(uid1) == ["CI_Alt"], "小号添加")
             check(info_db.player_name_exists("CI_Alt"), "小号参与玩家名查重")
+            check("alt_creations" in info_db.list_tables(), "alt_creations 小号创建台账表已创建")
+            info_db.add_alt_creation(uid1, "CI_Alt")
+            check(
+                info_db.count_alt_creations_since(uid1, "2000-01-01T00:00:00") == 1,
+                "add_alt_creation 计入年度配额",
+            )
+            check(
+                info_db.count_alt_creations_since(uid1, "2999-01-01T00:00:00") == 0,
+                "count_alt_creations_since 按创建时间过滤",
+            )
+            check(
+                any(
+                    row.get("name") == "CI_Alt"
+                    for row in info_db.list_alt_creations(uid1)
+                ),
+                "list_alt_creations 返回创建记录",
+            )
             info_db.set_premium_flag(uid1, "CI_Player", "premium")
             check(
                 info_db.get_premium_flags(uid1).get("CI_Player") == "premium",
@@ -299,6 +328,10 @@ def check_databases() -> None:
             check(uid2 not in info_db.get_followings(uid1), "remove_follow 移除关注")
             info_db.remove_alt_account(uid1, "CI_Alt")
             check(info_db.get_alt_accounts(uid1) == [], "小号移除")
+            check(
+                info_db.count_alt_creations_since(uid1, "2000-01-01T00:00:00") == 1,
+                "删除小号不删除台账（不退还年度额度）",
+            )
 
             check(user_db.delete_user(uid2) is True, "delete_user 删除用户")
             check(user_db.get_user(uid=uid2) is None, "删除后按 uid 查不到")
@@ -453,7 +486,9 @@ def check_databases() -> None:
                 ok("错误 base_rev 触发乐观锁冲突")
             else:
                 fail("错误 base_rev 未触发 WikiRevisionConflictError")
-            wiki_db.update_page("ci-test-page", "# CI Page\n\nEnglish body", author_uid=1, lang="en")
+            wiki_db.update_page(
+                "ci-test-page", "# CI Page\n\nEnglish body", author_uid=1, lang="en", base_rev=0
+            )
             check(
                 bool((wiki_db.get_page("ci-test-page") or {}).get("content_en")),
                 "多语言页面（en）写入",
@@ -478,10 +513,114 @@ def check_databases() -> None:
         finally:
             wiki_db.close()
 
+        # --- uploads（用户上传台账 / 配额统计） ---------------------------
+        upload_db = UploadDatabase()
+        upload_db.connect()
+        try:
+            check("uploads" in upload_db.list_tables(), "uploads 表已创建")
+            upload_id = upload_db.add(
+                uid1, "avatar", "ci-avatar.png", 1024, "avatar.png", "a" * 64
+            )
+            check(upload_id > 0, "add 返回自增 id")
+            row = upload_db.get(upload_id) or {}
+            check(
+                row.get("uid") == uid1
+                and row.get("kind") == "avatar"
+                and row.get("size") == 1024
+                and row.get("sha256") == "a" * 64,
+                "get 读取上传记录（uid / kind / size / sha256）",
+            )
+            check(
+                (upload_db.get_by_filename("ci-avatar.png") or {}).get("id") == upload_id,
+                "get_by_filename 命中落盘文件名",
+            )
+            try:
+                upload_db.add(uid1, "avatar", "ci-avatar.png", 1)
+            except sqlite3.IntegrityError:
+                ok("落盘文件名唯一索引生效（重复 filename 被拒绝）")
+            else:
+                fail("重复 filename 未被唯一索引拒绝")
+
+            upload_db.add(uid1, "wiki", "ci-wiki-file.pdf", 2048, "wiki.pdf")
+            check(upload_db.count_for_user(uid1) == 2, "count_for_user 统计 2 条记录")
+            check(upload_db.total_bytes(uid1) == 3072, "total_bytes 汇总总配额")
+            check(
+                upload_db.bytes_since(uid1, "2000-01-01T00:00:00") == 3072,
+                "bytes_since 统计起始时间之后的全部用量",
+            )
+            check(
+                upload_db.bytes_since(uid1, "2999-01-01T00:00:00") == 0,
+                "bytes_since 对未来的起始时间返回 0",
+            )
+            check(len(upload_db.list_for_user(uid1)) == 2, "list_for_user 返回 2 条")
+            check(len(upload_db.list_all()) == 2, "list_all 返回 2 条")
+
+            deleted = upload_db.delete(upload_id)
+            check(
+                (deleted or {}).get("filename") == "ci-avatar.png",
+                "delete 返回被删除的记录",
+            )
+            check(upload_db.get(upload_id) is None, "delete 后记录不存在")
+            check(upload_db.total_bytes(uid1) == 2048, "delete 后配额同步减少")
+            check(upload_db.delete(999999) is None, "删除不存在的记录返回 None")
+
+            removed = upload_db.delete_for_user(uid1)
+            check(len(removed) == 1, "delete_for_user 返回被删除的剩余记录")
+            check(
+                upload_db.count_for_user(uid1) == 0 and upload_db.total_bytes(uid1) == 0,
+                "delete_for_user 清空该用户的台账与配额",
+            )
+        finally:
+            upload_db.close()
+
+        # --- token_version 迁移（旧版 users 表没有该列） -------------------
+        legacy_name = "ci_legacy_user_data.db"
+        legacy_path = temp_dir / legacy_name
+        raw = sqlite3.connect(legacy_path)
+        try:
+            raw.execute(
+                """CREATE TABLE users (
+                    uid INTEGER PRIMARY KEY AUTOINCREMENT,
+                    email TEXT NOT NULL UNIQUE,
+                    username TEXT NOT NULL UNIQUE,
+                    fullname TEXT,
+                    password TEXT NOT NULL,
+                    avatar TEXT,
+                    permission INTEGER NOT NULL DEFAULT 1,
+                    locked INTEGER NOT NULL DEFAULT 0,
+                    banned INTEGER NOT NULL DEFAULT 0
+                )"""
+            )
+            raw.execute(
+                "INSERT INTO users (email, username, fullname, password) "
+                "VALUES (?, ?, ?, ?)",
+                ("ci_legacy@example.com", "ci_legacy", "CI 旧库用户", "0" * 64),
+            )
+            raw.commit()
+        finally:
+            raw.close()
+
+        legacy_db = UserDatabase(legacy_name)
+        legacy_db.connect()
+        try:
+            legacy_user = legacy_db.get_user(username="ci_legacy") or {}
+            check(
+                legacy_user.get("token_version") == 0,
+                "旧 users 表连接时自动迁移补齐 token_version 列（默认 0）",
+            )
+            legacy_db.set_token_version(int(legacy_user["uid"]), 7)
+            check(
+                (legacy_db.get_user(username="ci_legacy") or {}).get("token_version") == 7,
+                "迁移后的 token_version 可正常读写",
+            )
+        finally:
+            legacy_db.close()
+            legacy_path.unlink(missing_ok=True)
+
         db_files = sorted(p.name for p in temp_dir.glob("*.db"))
         check(
-            len(db_files) == 5,
-            f"生成 5 个数据库文件（实际 {len(db_files)} 个：{', '.join(db_files)}）",
+            len(db_files) == 6,
+            f"生成 6 个数据库文件（实际 {len(db_files)} 个：{', '.join(db_files)}）",
         )
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)

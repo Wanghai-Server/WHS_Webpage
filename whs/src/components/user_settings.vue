@@ -2,7 +2,7 @@
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { Pencil, UserRound, Trash2, LogOut } from 'lucide-vue-next'
+import { Pencil, UserRound, Trash2, LogOut, HardDrive } from 'lucide-vue-next'
 import ChangePassword from './change_password.vue'
 import CancelAccount from './cancel_account.vue'
 import ManageAccounts from './manage_accounts.vue'
@@ -22,20 +22,21 @@ const emit = defineEmits(['saved'])
 
 const { t, locale } = useI18n()
 const router = useRouter()
-const { state: authState, fetchMe, clearAuth } = useAuth()
+const { state: authState, fetchMe, logout: logoutSession } = useAuth()
 const { showTip } = useTips()
 const dialogBox = useDialogBox()
 const hcaptchaSiteKey = useHcaptchaSiteKey()
 
-// 退出登录：先弹全局确认框，确认后才清空本地登录态并回首页（与顶部用户菜单退出逻辑一致）
-async function logout() {
+// 退出登录：先弹全局确认框，确认后调用 useAuth().logout 吊销服务端会话，再回首页
+// （与顶部用户菜单退出逻辑一致）。
+async function signOut() {
   const ok = await dialogBox.confirm({
     title: t('settings.logoutConfirmTitle'),
     message: t('settings.logoutConfirmMessage'),
     danger: true,
   })
   if (!ok) return
-  clearAuth()
+  await logoutSession()
   router.push('/')
 }
 
@@ -59,14 +60,21 @@ const genderOptions = computed(() => [
 const profile = ref(props.user.profile || '')
 const profileEditorRef = ref(null)
 
-// 对话框开关（简介 / 基本资料 / 游戏账户 / 头像 / 邮箱 / 密码）
+// 对话框开关（简介 / 基本资料 / 游戏账户 / 我的上传 / 头像 / 邮箱 / 密码）
 const showProfileDialog = ref(false)
 const showBasicDialog = ref(false)
 const showAccountsDialog = ref(false)
+const showUploadsDialog = ref(false)
 const showAvatarDialog = ref(false)
 const showEmailDialog = ref(false)
 const showPasswordDialog = ref(false)
 const showCancelDialog = ref(false)
+
+// 我的上传（M-9）：列表 + 配额用量 + 删除
+const uploadItems = ref([])
+const uploadUsage = ref(null)
+const uploadsLoading = ref(false)
+const uploadsBusy = ref(false)
 
 // 头像对话框
 const avatarFile = ref(null)
@@ -256,6 +264,127 @@ function openAccountsDialog() {
   showAccountsDialog.value = true
 }
 
+// ---------- 我的上传（M-9） ----------
+
+const UPLOAD_KIND_KEYS = {
+  avatar: 'settings.uploads.kindAvatar',
+  exam_attachment: 'settings.uploads.kindExamAttachment',
+  exam_image: 'settings.uploads.kindExamImage',
+  exam_doc: 'settings.uploads.kindExamDoc',
+  wiki: 'settings.uploads.kindWiki',
+  wiki_import: 'settings.uploads.kindWikiImport',
+  markdown: 'settings.uploads.kindMarkdown',
+}
+
+function uploadKindLabel(kind) {
+  const key = UPLOAD_KIND_KEYS[kind]
+  return key ? t(key) : kind || '—'
+}
+
+// 字节数格式化：B / KiB / MiB / GiB / TiB（整数不带多余小数）
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0
+  if (n < 1024) return `${n} B`
+  const units = ['KiB', 'MiB', 'GiB', 'TiB']
+  let value = n
+  let unit = -1
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit += 1
+  }
+  const text = value >= 100 ? value.toFixed(0) : value >= 10 ? value.toFixed(1) : value.toFixed(2)
+  return `${String(Number(text))} ${units[unit]}`
+}
+
+function usageText(used, limit, unlimited) {
+  if (unlimited) return `${formatBytes(used)} / ${t('settings.uploads.unlimited')}`
+  return `${formatBytes(used)} / ${formatBytes(limit)}`
+}
+
+function usagePercent(used, limit) {
+  const total = Number(limit) || 0
+  if (total <= 0) return 0
+  return Math.min(100, Math.max(0, (Number(used) / total) * 100))
+}
+
+function formatUploadTime(value) {
+  if (!value) return ''
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return String(value)
+  return date.toLocaleString(locale.value, {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+}
+
+// 配额是否已满（用于删除成功后提示“可继续上传”）
+const uploadQuotaWasFull = computed(() => {
+  const usage = uploadUsage.value
+  if (!usage || usage.unlimited) return false
+  return (
+    Number(usage.total || 0) >= Number(usage.total_limit || 0) ||
+    Number(usage.monthly || 0) >= Number(usage.monthly_limit || 0)
+  )
+})
+
+async function fetchUploads() {
+  uploadsLoading.value = true
+  try {
+    const res = await fetch(`/api/user/${props.user.uid}/uploads`)
+    const data = await res.json().catch(() => ({}))
+    if (res.ok) {
+      uploadItems.value = Array.isArray(data.items) ? data.items : []
+      uploadUsage.value = data.usage || null
+    } else {
+      showTip('error', localMessage(data))
+    }
+  } catch (e) {
+    showTip('error', t('auth.request_failed'))
+    console.warn(e)
+  } finally {
+    uploadsLoading.value = false
+  }
+}
+
+function openUploadsDialog() {
+  showUploadsDialog.value = true
+  fetchUploads()
+}
+
+async function removeUpload(item) {
+  const ok = await dialogBox.confirm({
+    title: t('settings.uploads.deleteTitle'),
+    message: t('settings.uploads.deleteConfirm', {
+      name: item.original_name || item.filename,
+    }),
+    danger: true,
+    confirmText: t('settings.uploads.delete'),
+  })
+  if (!ok) return
+  const wasFull = uploadQuotaWasFull.value
+  uploadsBusy.value = true
+  try {
+    const res = await fetch(`/api/user/${props.user.uid}/uploads/${item.id}`, {
+      method: 'DELETE',
+    })
+    const data = await res.json().catch(() => ({}))
+    if (res.ok) {
+      await fetchUploads()
+      showTip('info', wasFull ? t('settings.uploads.deletedCanUpload') : t('settings.uploads.deleted'))
+    } else {
+      showTip('error', localMessage(data))
+    }
+  } catch (e) {
+    showTip('error', t('auth.request_failed'))
+    console.warn(e)
+  } finally {
+    uploadsBusy.value = false
+  }
+}
+
 function focusProfile() {
   openProfileDialog()
 }
@@ -279,6 +408,8 @@ function handleKeydown(e) {
     showBasicDialog.value = false
   } else if (showAccountsDialog.value) {
     showAccountsDialog.value = false
+  } else if (showUploadsDialog.value) {
+    showUploadsDialog.value = false
   }
 }
 
@@ -538,6 +669,17 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- 我的上传：查看已上传文件 / 配额用量，并删除释放空间（仅本人） -->
+    <div v-if="user.is_self" class="settings-card load-in" style="--load-delay: 140ms">
+      <div class="setting-row">
+        <span class="row-title">{{ t('settings.uploads.title') }}</span>
+        <button class="btn modify" @click="openUploadsDialog">
+          <HardDrive :size="16" />
+          <span>{{ t('settings.uploads.manage') }}</span>
+        </button>
+      </div>
+    </div>
+
     <!-- 行式修改模块：头像 / 邮箱 / 密码 -->
     <div class="settings-card load-in" style="--load-delay: 160ms">
       <div class="setting-row">
@@ -574,7 +716,7 @@ onUnmounted(() => {
     <div v-if="user.is_self" class="settings-card load-in" style="--load-delay: 360ms">
       <div class="setting-row">
         <span class="row-title">{{ t('settings.session') }}</span>
-        <button class="btn modify" @click="logout">
+        <button class="btn modify" @click="signOut">
           <LogOut :size="16" />
           <span>{{ t('userMenu.sign_out') }}</span>
         </button>
@@ -719,6 +861,85 @@ onUnmounted(() => {
             <ManageAccounts :user="user" frameless />
             <div class="dialog-actions">
               <button class="btn cancel" @click="showAccountsDialog = false">{{ t('admin.cancel') }}</button>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
+
+    <!-- 我的上传悬浮窗：文件列表 + 配额用量 + 删除 -->
+    <Teleport to="body">
+      <Transition name="dialog-fade">
+        <div v-if="showUploadsDialog" class="dialog-overlay">
+          <div class="dialog dialog-uploads">
+            <h3 class="dialog-title">{{ t('settings.uploads.title') }}</h3>
+
+            <!-- 配额用量：总计 / 本月；owner 等不限量账号显示“不限” -->
+            <div v-if="uploadUsage" class="upload-usage">
+              <div class="usage-item">
+                <div class="usage-head">
+                  <span>{{ t('settings.uploads.usageTotal') }}</span>
+                  <span class="usage-value">
+                    {{ usageText(uploadUsage.total, uploadUsage.total_limit, uploadUsage.unlimited) }}
+                  </span>
+                </div>
+                <div v-if="!uploadUsage.unlimited" class="usage-bar">
+                  <span
+                    class="usage-bar-fill"
+                    :style="{ width: `${usagePercent(uploadUsage.total, uploadUsage.total_limit)}%` }"
+                  ></span>
+                </div>
+              </div>
+              <div class="usage-item">
+                <div class="usage-head">
+                  <span>{{ t('settings.uploads.usageMonthly') }}</span>
+                  <span class="usage-value">
+                    {{ usageText(uploadUsage.monthly, uploadUsage.monthly_limit, uploadUsage.unlimited) }}
+                  </span>
+                </div>
+                <div v-if="!uploadUsage.unlimited" class="usage-bar">
+                  <span
+                    class="usage-bar-fill"
+                    :style="{ width: `${usagePercent(uploadUsage.monthly, uploadUsage.monthly_limit)}%` }"
+                  ></span>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="uploadsLoading" class="uploads-placeholder">
+              <span class="spinner"></span>
+              {{ t('admin.loading') }}
+            </div>
+            <p v-else-if="uploadItems.length === 0" class="uploads-empty">
+              {{ t('settings.uploads.empty') }}
+            </p>
+            <ul v-else class="upload-list">
+              <li v-for="item in uploadItems" :key="item.id" class="upload-item">
+                <div class="upload-main">
+                  <span class="upload-name" :title="item.filename">
+                    {{ item.original_name || item.filename }}
+                  </span>
+                  <span class="upload-meta">
+                    {{ uploadKindLabel(item.kind) }} · {{ formatBytes(item.size) }} ·
+                    {{ formatUploadTime(item.created_at) }}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="btn modify danger"
+                  :disabled="uploadsBusy"
+                  @click="removeUpload(item)"
+                >
+                  <Trash2 :size="16" />
+                  <span>{{ t('settings.uploads.delete') }}</span>
+                </button>
+              </li>
+            </ul>
+
+            <div class="dialog-actions">
+              <button class="btn cancel" @click="showUploadsDialog = false">
+                {{ t('admin.cancel') }}
+              </button>
             </div>
           </div>
         </div>
@@ -1115,6 +1336,128 @@ onUnmounted(() => {
 /* 管理游戏账户悬浮窗：内容比普通表单宽 */
 .dialog-wide {
   width: min(520px, 100%);
+}
+
+/* 我的上传悬浮窗：文件列表 + 配额用量，比普通表单宽 */
+.dialog-uploads {
+  width: min(640px, 100%);
+}
+
+/* 配额用量 */
+.upload-usage {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: var(--float-bg);
+}
+
+.usage-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.usage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--links-color);
+}
+
+.usage-value {
+  font-weight: 600;
+  color: var(--text-color);
+  white-space: nowrap;
+}
+
+.usage-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.2);
+  overflow: hidden;
+}
+
+.usage-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--notice-color);
+  transition: width 0.2s ease;
+}
+
+/* 上传列表 */
+.uploads-placeholder,
+.uploads-empty {
+  margin: 8px 0;
+  padding: 20px 0;
+  text-align: center;
+  font-size: 13px;
+  color: var(--links-color);
+}
+
+.uploads-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.upload-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 46vh;
+  overflow-y: auto;
+  margin: 0 0 16px;
+  padding: 0;
+  list-style: none;
+}
+
+.upload-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: var(--card-color);
+}
+
+.upload-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.upload-name {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-color);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.upload-meta {
+  font-size: 12px;
+  color: var(--links-color);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 列表里的删除按钮更紧凑，避免挤压文件名 */
+.upload-item .btn {
+  flex-shrink: 0;
+  padding: 8px 12px;
 }
 
 /* Markdown 编辑器弹窗：宽度足够放下标签 + 语法工具条，避免工具条换行导致高度跳动 */

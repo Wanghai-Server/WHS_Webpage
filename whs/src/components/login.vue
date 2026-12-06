@@ -91,7 +91,7 @@ async function submit() {
     const data = await res.json().catch(() => ({}))
 
     if (res.ok) {
-      setAuth(data.token, data.user)
+      setAuth(data.user || { uid: data.uid })
       fetchMe() // 登录成功：刷新公共用户数据（操作变更后统一重新拉取）
       // 权限 < 2（guest/user，尚未通过入服考试）：跳转"加入我们"（考试入口）
       const permission = data.user?.permission ?? 0
@@ -101,16 +101,7 @@ async function submit() {
       return
     }
 
-    // 账号不存在：切到注册并预填
-    if (data.code === 'user_not_found') {
-      if (mode.value === 'account') {
-        emit('switch-register', { email: identifier.value.trim(), password: password.value })
-      } else {
-        emit('switch-register', { email: email.value.trim(), code: code.value.trim() })
-      }
-      return
-    }
-
+    // 统一错误提示（不区分账号不存在 / 密码错误，避免账号枚举）
     showTip('error', localMessage(data))
   } catch(e) {
     showTip('error', t('auth.request_failed'))
