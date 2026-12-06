@@ -25,6 +25,10 @@ def _secret_default_config() -> dict:
         "server": {"host": "h1.getmc.cn", "port": 31410, "timeout": 5},
         # MCDR 插件通信的 WS 服务端口（仅监听环回地址 127.0.0.1）
         "ws_port": 8765,
+        # MCDR 插件连接后端 WS 时使用的共享 token；留空则后端不启动 WS 服务
+        "ws_token": "",
+        # 会话 Cookie：cookie_secure 取 "auto"（按请求 scheme 判断）或 true/false
+        "auth": {"cookie_secure": "auto"},
         # GamesAI hub 的 peer 连接（后端常驻，浏览器不直连）
         "gamesai": {
             "enabled": False,

@@ -4,9 +4,14 @@
 - 后端按登录用户选择的游戏账号过滤会话，`sessions: all` 不会暴露给前端；
 - 工具执行结果不返回前端，只返回工具名称与参数。
 """
+# P-1（安全审计）：站点沿用当前用户的网站等级（min(4, permission)）原样发送，
+# 不在站点侧加权限上限；实际可用工具等级依赖 hub 的
+# websocket.peer_access.whs_webpage.permission（README「接入 GamesAI」示例为 2）。
+# 缺少该条目时 hub 不会封顶，部署时必须显式配置并随 hub 版本复核。
 import asyncio
 import json
 import re
+import time
 import uuid
 
 from fastapi import APIRouter, Body, Depends
@@ -14,7 +19,8 @@ from fastapi.responses import StreamingResponse
 
 from ai_peer import AiPeerError
 from api.project import user_player_names
-from main import ERROR_STATUS, _error_response, ai_peer, get_current_user
+from main import ERROR_MESSAGES, ERROR_STATUS, _error_response, ai_peer, get_current_user
+from security import SlidingWindowLimiter
 
 router = APIRouter()
 
@@ -22,6 +28,14 @@ router = APIRouter()
 AI_MEMBER_PERMISSION = 2
 # 单次提问上限，与 hub 的 32 KiB 保持一致
 MAX_CONTENT_BYTES = 32 * 1024
+# 同一 uid 每分钟最多 3 次提问；permission=4（owner）不限（P-4）
+AI_RATE_LIMIT = 3
+AI_RATE_WINDOW_SECONDS = 60
+AI_CHAT_LIMITER = SlidingWindowLimiter(AI_RATE_LIMIT, AI_RATE_WINDOW_SECONDS)
+
+# 站点侧单轮总上限：最长 10 分钟、累计文本 4 MiB（P-5）
+MAX_STREAM_SECONDS = 10 * 60
+MAX_STREAM_TEXT_BYTES = 4 * 1024 * 1024
 
 # chat_id 由前端生成，用于把 SSE 流与取消请求绑定
 CHAT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -40,11 +54,14 @@ _ERROR_MAP: dict[str, tuple[str, bool]] = {
     "stream_too_large": ("ai_stream_too_large", False),
     "history:false is not supported": ("ai_internal", False),
     "user and content are required": ("ai_request_invalid", False),
+    # ai_peer 自身产生的稳定错误码
+    "ai_unavailable": ("ai_unavailable", True),
+    "ai_timeout": ("ai_timeout", True),
 }
 
 
 def _map_error(error: str) -> tuple[str, bool]:
-    """把 hub 的字符串错误映射成官网错误码。"""
+    """把 hub / peer 的字符串错误映射成官网错误码；未知错误归为 ai_failed。"""
     return _ERROR_MAP.get(error, ("ai_failed", False))
 
 
@@ -53,10 +70,38 @@ def _sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+def _fixed_error_message(code: str) -> dict:
+    """SSE 错误使用固定的双语文案（P-7），不回显 hub 的原始错误。"""
+    return ERROR_MESSAGES.get(code, ERROR_MESSAGES["ai_internal"])
+
+
+def _sse_error(code: str, retryable: bool) -> str:
+    """拼一条不泄露内部细节的 SSE error 帧。"""
+    return _sse(
+        "error",
+        {"code": code, "message": _fixed_error_message(code), "retryable": retryable},
+    )
+
+
+def _chat_rate_limit_ok(user: dict) -> bool:
+    """按 uid 做每分钟限流；permission=4（owner）不限制（P-4）。"""
+    if int(user.get("permission") or 0) == 4:
+        return True
+    uid = int(user.get("uid") or 0)
+    return AI_CHAT_LIMITER.allow(f"uid:{uid}")
+
+
 @router.get("/api/ai/status")
-def ai_status():
-    """AI 服务状态：是否启用、是否已连接、hub 能力。不含 token。"""
-    return ai_peer.status()
+def ai_status(user: dict | None = Depends(get_current_user)):
+    """AI 服务状态：不含 token。
+
+    匿名只返回 ``{enabled, available}``，避免暴露 hub 名称 / 能力 / 错误细节；
+    已登录返回完整状态（P-8）。被封禁的账号由 get_current_user 统一抛 403。
+    """
+    full = ai_peer.status()
+    if user is None:
+        return {"enabled": bool(full.get("enabled")), "available": bool(full.get("available"))}
+    return full
 
 
 @router.post("/api/ai/chat")
@@ -91,6 +136,10 @@ async def ai_chat(payload: dict = Body(...), user: dict | None = Depends(get_cur
     if not ai_peer.status()["available"]:
         return _error_response("ai_unavailable", 503)
 
+    # P-4：鉴权与参数校验之后、任何 hub 请求之前按 uid 限流；owner 不限制
+    if not _chat_rate_limit_ok(user):
+        return _error_response("ai_rate_limited", 429)
+
     # 官网只校验“是否曾经有过会话”；没有历史就不放行
     try:
         listing = await ai_peer.request(
@@ -120,7 +169,8 @@ async def ai_chat(payload: dict = Body(...), user: dict | None = Depends(get_cur
         generator,
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "private, no-store",
+            "Vary": "Authorization",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
@@ -132,11 +182,27 @@ async def _stream_chat(*, uid: int, account: str, content: str, chat_id: str, pe
 
     ``chat_id`` 只是前端的取消句柄；发给 hub 的 ``client_request_id`` 由后端生成，
     避免不同用户 / 标签页用相同 chat_id 时互相覆盖事件队列。
+
+    P-5：站点侧还有单轮总时长（10 分钟）与累计文本（4 MiB）上限，超限时
+    发送 error + done，并在 finally 中通知 hub 取消，避免继续消耗 LLM 额度。
     """
     client_request_id = f"whs#{uid}#{uuid.uuid4().hex}"
     queue = ai_peer.open_stream(client_request_id)
     stream_id = ""
     ended = False
+    total_text_bytes = 0
+    limit_code = ""
+    deadline = time.monotonic() + MAX_STREAM_SECONDS
+
+    def charge_text(text: str) -> bool:
+        """累计本轮已发送的文本字节数；超过上限时返回 False。"""
+        nonlocal total_text_bytes
+        size = len(text.encode("utf-8"))
+        if total_text_bytes + size > MAX_STREAM_TEXT_BYTES:
+            return False
+        total_text_bytes += size
+        return True
+
     try:
         ack = await ai_peer.request(
             "ai_request",
@@ -158,32 +224,56 @@ async def _stream_chat(*, uid: int, account: str, content: str, chat_id: str, pe
 
         idle = ai_peer.stream_idle_timeout
         while True:
-            item = await asyncio.wait_for(queue.get(), timeout=idle)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print(f"[ai] 本轮超过 {MAX_STREAM_SECONDS}s 上限，已停止", flush=True)
+                raise asyncio.TimeoutError
+            item = await asyncio.wait_for(queue.get(), timeout=min(idle, remaining))
             kind = str(item.get("kind") or "")
             if kind == "content_delta":
-                yield _sse("delta", {"text": item.get("text") or ""})
+                text = str(item.get("text") or "")
+                if not charge_text(text):
+                    limit_code = "ai_stream_too_large"
+                    break
+                yield _sse("delta", {"text": text})
             elif kind == "reasoning_delta":
-                yield _sse("thinking", {"text": item.get("text") or ""})
+                text = str(item.get("text") or "")
+                if not charge_text(text):
+                    limit_code = "ai_stream_too_large"
+                    break
+                yield _sse("thinking", {"text": text})
             elif kind == "tool_call":
                 # 只返回工具名称与参数，不返回执行结果
+                arguments = str(item.get("arguments") or "")
+                if not charge_text(arguments):
+                    limit_code = "ai_stream_too_large"
+                    break
                 yield _sse(
                     "tool",
                     {
                         "id": item.get("tool_call_id") or "",
                         "name": item.get("tool_name") or "",
-                        "arguments": item.get("arguments") or "",
+                        "arguments": arguments,
                     },
                 )
             elif kind == "notice":
-                yield _sse("notice", {"text": item.get("text") or ""})
+                text = str(item.get("text") or "")
+                if not charge_text(text):
+                    limit_code = "ai_stream_too_large"
+                    break
+                yield _sse("notice", {"text": text})
             elif kind == "end":
-                ended = True
-                if not item.get("ok") and item.get("error"):
-                    code, retryable = _map_error(str(item.get("error")))
-                    yield _sse(
-                        "error",
-                        {"code": code, "message": str(item.get("error")), "retryable": retryable},
-                    )
+                # 站点侧队列溢出时注入的终止事件：hub 仍在推送，交由 finally 取消
+                if not item.get("cancel_upstream"):
+                    ended = True
+                raw_error = str(item.get("error") or "")
+                if not item.get("ok") and raw_error:
+                    # 原始 hub 错误只写服务端日志（P-7），浏览器只收到固定文案
+                    print(f"[ai] hub 流错误：{raw_error}", flush=True)
+                    code, retryable = _map_error(raw_error)
+                    if code == "ai_failed":
+                        code, retryable = "ai_internal", False
+                    yield _sse_error(code, retryable)
                 yield _sse(
                     "done",
                     {
@@ -194,19 +284,23 @@ async def _stream_chat(*, uid: int, account: str, content: str, chat_id: str, pe
                     },
                 )
                 break
+        if limit_code:
+            print(f"[ai] 本轮累计文本超过 {MAX_STREAM_TEXT_BYTES} 字节，已停止", flush=True)
+            yield _sse_error(limit_code, False)
+            yield _sse("done", {"ok": False, "stopped": False, "rounds": 0, "usage": None})
     except asyncio.TimeoutError:
-        yield _sse("error", {"code": "ai_timeout", "message": "AI 响应超时", "retryable": True})
+        yield _sse_error("ai_timeout", True)
         yield _sse("done", {"ok": False, "stopped": False, "rounds": 0, "usage": None})
     except AiPeerError as exc:
         code, retryable = _map_error(exc.code)
-        yield _sse("error", {"code": code, "message": exc.message, "retryable": retryable})
+        if code == "ai_failed":
+            print(f"[ai] peer 错误：{exc.code}: {exc.message}", flush=True)
+            code, retryable = "ai_internal", False
+        yield _sse_error(code, retryable)
         yield _sse("done", {"ok": False, "stopped": False, "rounds": 0, "usage": None})
     except Exception as exc:  # noqa: BLE001 - 兜底，避免流中断没有任何提示
         print(f"[ai] stream error: {type(exc).__name__}: {exc}", flush=True)
-        yield _sse(
-            "error",
-            {"code": "ai_internal", "message": "AI 服务内部错误", "retryable": False},
-        )
+        yield _sse_error("ai_internal", False)
         yield _sse("done", {"ok": False, "stopped": False, "rounds": 0, "usage": None})
     finally:
         ai_peer.close_stream(client_request_id)

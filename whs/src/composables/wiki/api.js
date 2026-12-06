@@ -98,6 +98,13 @@ export const wikiApi = {
       disambig,
     })),
 
+  // 页面改名：服务端在同一事务内迁移 slug / 保留修订与页面权限 / 建旧→新重定向
+  renamePage: (slug, newSlug, lang) =>
+    request(`/page/${encodePath(slug)}/rename`, jsonOptions('POST', {
+      new_slug: newSlug,
+      lang: lang || 'zh',
+    })),
+
   // 重定向（管理接口；页面改名后旧路径自动跳转）
   createRedirect: (fromSlug, toSlug) =>
     request('/redirects', jsonOptions('POST', { from_slug: fromSlug, to_slug: toSlug })),

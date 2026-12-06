@@ -20,6 +20,7 @@ import {
   cancelAiChat,
   fetchAiAccounts,
   fetchAiStatus,
+  localMessage,
   streamAiChat,
 } from '../../composables/ai/api'
 
@@ -86,13 +87,25 @@ const ERROR_KEYS = {
 
 function errorText(code, fallback = '') {
   const key = ERROR_KEYS[code]
-  return key ? t(`pages.ai.errors.${key}`) : fallback || t('pages.ai.errors.failed')
+  if (key) return t(`pages.ai.errors.${key}`)
+  // SSE message 是固定双语文案；后端错误响应也是 {zh, en}
+  return localMessage(fallback) || t('pages.ai.errors.failed')
 }
 
 async function loadStatus() {
   try {
-    status.value = await fetchAiStatus()
+    // 登录后带 token 才能拿到完整状态；匿名只返回 {enabled, available}
+    status.value = await fetchAiStatus(authState.token)
   } catch (e) {
+    if (e instanceof AiApiError && (e.status === 401 || e.status === 403)) {
+      // 令牌失效 / 账号被封禁：状态按未登录处理，不把 401/403 当错误展示
+      try {
+        status.value = await fetchAiStatus('')
+      } catch {
+        status.value = { enabled: false, available: false }
+      }
+      return
+    }
     status.value = { enabled: false, connected: false, available: false, error: e.message }
   }
 }

@@ -12,6 +12,7 @@
 - MCDR 离线时读接口回退 10s 缓存并标记 offline，写接口返回 503。
 """
 
+import asyncio
 import datetime
 import threading
 import time
@@ -103,6 +104,21 @@ def _cached_items() -> list[dict]:
     with _CACHE_LOCK:
         items = _PROJECT_CACHE["items"]
         return list(items) if isinstance(items, list) else []
+
+
+def _cached_project(name: str) -> dict | None:
+    """从 10s TTL 的列表缓存中读取同名工程；缓存过期或未命中返回 None。"""
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        items = _PROJECT_CACHE["items"]
+        if not isinstance(items, list):
+            return None
+        if now - _PROJECT_CACHE["fetched_at"] >= PROJECT_CACHE_TTL:
+            return None
+        for project in items:
+            if project.get("name") == name:
+                return dict(project)
+    return None
 
 
 def _cache_apply_project(project: dict) -> None:
@@ -309,12 +325,25 @@ def project_list(user: dict | None = Depends(get_current_user)):
 
 
 @router.get("/api/projects/detail")
-def project_detail(name: str = "", user: dict | None = Depends(get_current_user)):
-    """工程详情（公开）：离线时返回缓存并标记 stale。"""
+async def project_detail(name: str = "", user: dict | None = Depends(get_current_user)):
+    """工程详情（公开）：优先复用列表缓存；离线时返回缓存并标记 stale。
+
+    列表缓存新鲜且包含该项目时直接返回，避免每次请求都走 WS；未命中时用
+    ``asyncio.to_thread`` 执行同步 WS 调用，不阻塞事件循环。
+    """
     name = (name or "").strip()
     if not name:
         return _project_error("project_name_invalid")
-    project, online, code = _get_project(name)
+    cached = _cached_project(name)
+    if cached is not None:
+        online = ws_server.has_clients
+        return {
+            "project": _serialize_project(cached),
+            "viewer": _viewer(cached, user),
+            "online": online,
+            "stale": not online,
+        }
+    project, online, code = await asyncio.to_thread(_get_project, name)
     if code is not None:
         return _project_error(code)
     return {

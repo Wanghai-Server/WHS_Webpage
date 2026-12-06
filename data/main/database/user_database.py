@@ -4,6 +4,7 @@
 ``data/database/basic_user_data.db``，内部使用一张 ``users`` 表存储用户基础数据。
 """
 
+import datetime
 import json
 import re
 import sqlite3
@@ -40,8 +41,9 @@ USER_TABLE_COLUMNS: dict[str, str] = {
     "password": "TEXT NOT NULL",                   # 后端计算的 sha256 哈希
     "avatar": "TEXT",                               # 头像文件名，可空（NULL 表示无头像）
     "permission": "INTEGER NOT NULL DEFAULT 1",     # 0=guest 1=user 2=player 3=admin 4=owner
-    "locked": "INTEGER NOT NULL DEFAULT 0",         # 0/1，连续输错 5 次后锁定
+    "locked": "INTEGER NOT NULL DEFAULT 0",         # 0/1，管理员锁定（登录失败不再写库锁定）
     "banned": "INTEGER NOT NULL DEFAULT 0",         # 0/1，管理员封禁
+    "token_version": "INTEGER NOT NULL DEFAULT 0",  # 会话版本：改密/重置/登出时 +1，旧令牌立即失效
 }
 
 
@@ -437,6 +439,26 @@ class UserDatabase(BasicDatabase):
         )
         self._conn.commit()
 
+    def set_token_version(self, uid: int, version: int) -> None:
+        """设置用户的会话版本号（递增后所有旧令牌立即失效）。"""
+        if self.get_user(uid=uid) is None:
+            raise UserNotFoundError(f"uid={uid} 的用户不存在")
+        self._conn.execute(
+            f"UPDATE {self.TABLE_NAME} SET token_version = ? WHERE uid = ?",
+            (int(version), int(uid)),
+        )
+        self._conn.commit()
+
+    def set_avatar(self, uid: int, filename: str | None) -> None:
+        """设置/清空头像文件名（None 表示无头像）。"""
+        if self.get_user(uid=uid) is None:
+            raise UserNotFoundError(f"uid={uid} 的用户不存在")
+        self._conn.execute(
+            f"UPDATE {self.TABLE_NAME} SET avatar = ? WHERE uid = ?",
+            (filename, int(uid)),
+        )
+        self._conn.commit()
+
     def delete_user(self, uid: int) -> bool:
         """按 ``uid`` 删除用户，返回是否真的删除了。"""
         cursor = self._conn.execute(
@@ -582,6 +604,21 @@ class UserInfoDatabase(UserDatabase, BasicDatabase):
         self._conn.execute(
             f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{self.TABLE_NAME}_player_name "
             f"ON {self.TABLE_NAME}(player_name)"
+        )
+        # 小号创建台账：自然年配额按创建时间统计，删除小号不退还额度。
+        self.create_table(
+            "alt_creations",
+            {
+                "id": "INTEGER PRIMARY KEY AUTOINCREMENT",
+                "uid": "INTEGER NOT NULL",
+                "name": "TEXT NOT NULL",
+                "created_at": "TEXT NOT NULL",
+            },
+            if_not_exists=True,
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_alt_creations_uid "
+            "ON alt_creations(uid, created_at)"
         )
         self._conn.commit()
 
@@ -889,6 +926,37 @@ class UserInfoDatabase(UserDatabase, BasicDatabase):
         )
         self._conn.commit()
         return cursor.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # 小号创建台账（年度配额）
+    # ------------------------------------------------------------------
+
+    def add_alt_creation(self, uid: int, name: str) -> None:
+        """登记一次小号创建（用于年度配额统计，删除小号不删除此记录）。"""
+        self._conn.execute(
+            "INSERT INTO alt_creations (uid, name, created_at) VALUES (?, ?, ?)",
+            (
+                int(uid),
+                str(name),
+                datetime.datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+        self._conn.commit()
+
+    def count_alt_creations_since(self, uid: int, since_iso: str) -> int:
+        """统计某用户自 ``since_iso`` 以来创建的小号数量。"""
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM alt_creations WHERE uid = ? AND created_at >= ?",
+            (int(uid), str(since_iso)),
+        ).fetchone()
+        return int(row["n"] or 0)
+
+    def list_alt_creations(self, uid: int) -> list[dict[str, Any]]:
+        """返回某用户的小号创建记录（最新在前）。"""
+        rows = self._conn.execute(
+            "SELECT * FROM alt_creations WHERE uid = ? ORDER BY id DESC", (int(uid),)
+        ).fetchall()
+        return [self._row_to_dict(row) for row in rows]
 
     # ------------------------------------------------------------------
     # 键值接口：以 uid（字符串形式）为 key，覆盖父类以 username 为 key 的语义

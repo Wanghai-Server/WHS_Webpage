@@ -22,6 +22,7 @@ import hashlib
 import re
 import sqlite3
 from collections import defaultdict
+from contextlib import contextmanager
 from typing import Any
 
 from .user_database import UserDatabase
@@ -41,6 +42,13 @@ DEFAULT_MIN_PERMISSION = 2
 # slug 合法规则：小写字母 / 数字 / 短横线组成的分段，以 / 分隔层级。
 SLUG_PATTERN = re.compile(r"^[a-z0-9-]+(?:\/[a-z0-9-]+)*$")
 SLUG_MAX_LENGTH = 200
+
+# 保留段名：这些路径段会被更具体的路由（.../{slug}/history、.../{slug}/permission）
+# 抢先匹配，导致同名的真实页面无法通过通用路由访问。新 slug 一律禁止包含。
+RESERVED_SLUG_SEGMENTS = ("history", "permission")
+
+# revisions 唯一索引名（迁移时幂等创建）。
+REVISION_UNIQUE_INDEX = "idx_wiki_revisions_page_lang_rev"
 
 # 单语言 Markdown 上限（字符数）。
 MAX_CONTENT_LENGTH = 200_000
@@ -236,6 +244,11 @@ def validate_slug(slug: str) -> str:
         raise WikiSlugInvalidError(
             f"slug {slug!r} 不合法：仅允许小写字母/数字/短横线组成的路径段（以 / 分隔）"
         )
+    for segment in slug.split("/"):
+        if segment in RESERVED_SLUG_SEGMENTS:
+            raise WikiSlugReservedError(
+                f"slug {slug!r} 包含保留段名 {segment!r}（history / permission）"
+            )
     return slug
 
 
@@ -308,6 +321,12 @@ class WikiSlugInvalidError(WikiDatabaseError):
     code = "wiki_slug_invalid"
 
 
+class WikiSlugReservedError(WikiDatabaseError):
+    """slug 包含会被路由遮蔽的保留段名（history / permission）。"""
+
+    code = "wiki_slug_reserved"
+
+
 class WikiLangInvalidError(WikiDatabaseError):
     """语言不在 :data:`LANGS` 中。"""
 
@@ -377,6 +396,10 @@ ERROR_MESSAGES: dict[str, dict[str, str]] = {
     "wiki_slug_invalid": {
         "zh": "页面路径不合法：仅允许小写字母、数字、短横线和斜杠",
         "en": "Invalid page path: lowercase letters, digits, hyphens and slashes only",
+    },
+    "wiki_slug_reserved": {
+        "zh": "页面路径不能包含保留段名 history / permission，请更换路径",
+        "en": "Page path must not contain the reserved segment history / permission; choose another path",
     },
     "wiki_lang_invalid": {
         "zh": "不支持的语言",
@@ -514,6 +537,7 @@ class WikiDatabase(UserDatabase):
             self.REDIRECT_TABLE_NAME, WIKI_REDIRECT_TABLE_COLUMNS, if_not_exists=True
         )
         self._migrate_languages()
+        self._ensure_revision_unique_index()
         self._seed_welcome()
         self._refresh_welcome_seed()
         self.rebuild_auto_disambig()
@@ -560,6 +584,29 @@ class WikiDatabase(UserDatabase):
                         pass  # 旧版 SQLite 不支持 DROP COLUMN，保留旧列（无碍）
         self._conn.commit()
 
+    def _ensure_revision_unique_index(self) -> None:
+        """为 ``revisions(page_id, lang, rev_no)`` 建立唯一索引（幂等迁移）。
+
+        旧库可能因为并发写入已经存在重复 ``rev_no``：先保留每组最大 id 的一条
+        再建索引，否则唯一索引会创建失败；索引已存在时直接跳过清理。
+        """
+        exists = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?",
+            (REVISION_UNIQUE_INDEX,),
+        ).fetchone()
+        if exists is not None:
+            return
+        with self._write_transaction():
+            self._conn.execute(
+                f"DELETE FROM {self.REVISION_TABLE_NAME} WHERE id NOT IN ("
+                f"SELECT MAX(id) FROM {self.REVISION_TABLE_NAME} "
+                f"GROUP BY page_id, lang, rev_no)"
+            )
+            self._conn.execute(
+                f"CREATE UNIQUE INDEX IF NOT EXISTS {REVISION_UNIQUE_INDEX} "
+                f"ON {self.REVISION_TABLE_NAME}(page_id, lang, rev_no)"
+            )
+
     def _seed_welcome(self) -> None:
         """pages 为空时写入欢迎页（双语，首次启动体验）。"""
         row = self._conn.execute(
@@ -569,7 +616,7 @@ class WikiDatabase(UserDatabase):
             return
         self.create_page(WELCOME_SLUG, WELCOME_CONTENT_ZH, author_uid=0, lang="zh")
         self.update_page(
-            WELCOME_SLUG, WELCOME_CONTENT_EN, author_uid=0, lang="en", base_rev=None
+            WELCOME_SLUG, WELCOME_CONTENT_EN, author_uid=0, lang="en", base_rev=0
         )
 
     def _refresh_welcome_seed(self) -> None:
@@ -607,6 +654,25 @@ class WikiDatabase(UserDatabase):
     # 内部工具
     # ------------------------------------------------------------------
 
+    @contextmanager
+    def _write_transaction(self):
+        """在 ``BEGIN IMMEDIATE`` 事务中执行写操作（同一连接内跨语句原子）。
+
+        乐观锁的 check + insert 必须位于同一事务：仅靠先 SELECT 再 INSERT 时，
+        两个并发请求可能同时通过 base_rev 校验，产生重复 rev_no 或后写覆盖先写。
+        事务期间持有连接锁（``_LockedConnection`` 共用同一把 RLock），并借助
+        ``BEGIN IMMEDIATE`` 在数据库层串行化写事务。
+        """
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._conn.commit()
+
     def _get_page_row(self, *, page_id: int | None = None, slug: str | None = None):
         """按 id 或 slug 查询页面行；不存在返回 None。"""
         if page_id is not None:
@@ -631,9 +697,18 @@ class WikiDatabase(UserDatabase):
 
     def _insert_revision(
         self, page_id: int, lang: str, rev_no: int, title: str, content: str,
-        summary: str | None, author_uid: int,
+        summary: str | None, author_uid: int, *, commit: bool = True,
     ) -> int:
-        """写入一条修订快照并修剪超出上限的最旧修订，返回修订 id。"""
+        """写入一条修订快照并修剪超出上限的最旧修订，返回修订 id。
+
+        ``commit=False`` 时假定调用方已开启事务（如乐观锁 check + insert）。
+        """
+        if commit:
+            with self._write_transaction():
+                return self._insert_revision(
+                    page_id, lang, rev_no, title, content, summary, author_uid,
+                    commit=False,
+                )
         lang = validate_lang(lang)
         cursor = self._conn.execute(
             f"INSERT INTO {self.REVISION_TABLE_NAME} "
@@ -649,14 +724,21 @@ class WikiDatabase(UserDatabase):
             f"ORDER BY rev_no DESC LIMIT ?)",
             (page_id, lang, page_id, lang, MAX_REVISIONS),
         )
-        self._conn.commit()
         return int(cursor.lastrowid)
 
     def _apply_update(
         self, page: dict[str, Any], content: str, lang: str,
-        summary: str | None, author_uid: int,
+        summary: str | None, author_uid: int, *, commit: bool = True,
     ) -> dict[str, Any]:
-        """以新内容（指定语言）生成下一个修订并更新 pages 行，返回更新后的页面字典。"""
+        """以新内容（指定语言）生成下一个修订并更新 pages 行，返回更新后的页面字典。
+
+        ``commit=False`` 时复用调用方开启的事务（保证读当前 rev_no 与写入同一事务）。
+        """
+        if commit:
+            with self._write_transaction():
+                return self._apply_update(
+                    page, content, lang, summary, author_uid, commit=False
+                )
         lang = validate_lang(lang)
         title = extract_wiki_title(content) or page["slug"]
         rev_no = self._current_rev_no(page["id"], lang) + 1
@@ -667,7 +749,9 @@ class WikiDatabase(UserDatabase):
             f"updated_by_uid = ?, updated_at = ? WHERE id = ?",
             (title, content, author_uid, _now(), page["id"]),
         )
-        self._insert_revision(page["id"], lang, rev_no, title, content, summary, author_uid)
+        self._insert_revision(
+            page["id"], lang, rev_no, title, content, summary, author_uid, commit=False
+        )
         return self.get_page_by_id(page["id"])
 
     # ------------------------------------------------------------------
@@ -693,22 +777,25 @@ class WikiDatabase(UserDatabase):
             raise WikiContentEmptyError("页面内容不能为空")
         if len(content) > MAX_CONTENT_LENGTH:
             raise WikiContentTooLargeError("页面内容超过上限")
-        if self._get_page_row(slug=slug) is not None:
-            raise WikiSlugExistsError(f"slug {slug!r} 已存在")
         title = extract_wiki_title(content) or slug
         now = _now()
         content_col = _content_col(lang)
         title_col = _title_col(lang)
-        cursor = self._conn.execute(
-            f"INSERT INTO {self.TABLE_NAME} "
-            f"(slug, {title_col}, {content_col}, min_permission, disambig, "
-            f"author_uid, updated_by_uid, created_at, updated_at) "
-            f"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (slug, title, content, min_permission, 1 if disambig else 0,
-             author_uid, author_uid, now, now),
-        )
-        page_id = int(cursor.lastrowid)
-        self._insert_revision(page_id, lang, 1, title, content, "", author_uid)
+        with self._write_transaction():
+            if self._get_page_row(slug=slug) is not None:
+                raise WikiSlugExistsError(f"slug {slug!r} 已存在")
+            cursor = self._conn.execute(
+                f"INSERT INTO {self.TABLE_NAME} "
+                f"(slug, {title_col}, {content_col}, min_permission, disambig, "
+                f"author_uid, updated_by_uid, created_at, updated_at) "
+                f"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (slug, title, content, min_permission, 1 if disambig else 0,
+                 author_uid, author_uid, now, now),
+            )
+            page_id = int(cursor.lastrowid)
+            self._insert_revision(
+                page_id, lang, 1, title, content, "", author_uid, commit=False
+            )
         self.rebuild_auto_disambig()  # 新页面可能引发标题歧义
         self._sync_fts()
         return self.get_page_by_id(page_id)
@@ -723,40 +810,66 @@ class WikiDatabase(UserDatabase):
         """按 id 读取页面；不存在返回 None。"""
         return self._row_to_dict(self._get_page_row(page_id=page_id))
 
+    def get_shadowed_reserved_page(self, full_slug: str) -> dict[str, Any] | None:
+        """检查 ``full_slug`` 是否是一条最后一段为保留段的既有页面。
+
+        这类页面是引入保留段校验之前创建的：它们的 URL 会被
+        ``.../{slug}/history`` / ``.../{slug}/permission`` 路由抢先匹配。
+        路由层据此返回明确的 410，提示用户改名。
+        """
+        if not isinstance(full_slug, str) or "/" not in full_slug:
+            return None
+        if full_slug.rsplit("/", 1)[-1] not in RESERVED_SLUG_SEGMENTS:
+            return None
+        return self.get_page(full_slug)
+
     def update_page(
         self, slug: str, content: str, author_uid: int, lang: str = "zh",
-        *, base_rev: int | None = None, summary: str | None = None,
+        *, base_rev: int, summary: str | None = None,
         disambig: bool | None = None,
     ) -> dict[str, Any]:
         """更新页面指定语言的内容（乐观锁），返回更新后的页面字典。
 
-        :param base_rev: 调用方基于的修订号；与当前语言修订号不符时抛
-            :class:`WikiRevisionConflictError`（None 表示不校验）。
+        乐观锁的「读取当前 rev_no → 比较 base_rev → 写入新修订」全部在同一
+        ``BEGIN IMMEDIATE`` 事务内完成，并发保存不会同时通过校验。
+
+        :param base_rev: 调用方基于的修订号（必填）；与当前语言修订号不符时抛
+            :class:`WikiRevisionConflictError`。
         :param disambig: 是否更新消歧义标记（None 表示保持不变）。
         :raises WikiPageNotFoundError / WikiContentEmptyError /
                 WikiContentTooLargeError / WikiRevisionConflictError
         """
         lang = validate_lang(lang)
-        page = self.get_page(slug)
-        if page is None:
-            raise WikiPageNotFoundError(f"页面 {slug!r} 不存在")
+        if (
+            isinstance(base_rev, bool)
+            or not isinstance(base_rev, int)
+            or base_rev < 0
+        ):
+            raise WikiRevisionConflictError(
+                f"base_rev={base_rev!r} 不合法：必须是非负整数"
+            )
         if not isinstance(content, str) or not content.strip():
             raise WikiContentEmptyError("页面内容不能为空")
         if len(content) > MAX_CONTENT_LENGTH:
             raise WikiContentTooLargeError("页面内容超过上限")
-        current = self._current_rev_no(page["id"], lang)
-        if base_rev is not None and int(base_rev) != current:
-            raise WikiRevisionConflictError(
-                f"base_rev={base_rev} 与 {lang} 当前 rev_no={current} 不符"
+        with self._write_transaction():
+            page = self.get_page(slug)
+            if page is None:
+                raise WikiPageNotFoundError(f"页面 {slug!r} 不存在")
+            current = self._current_rev_no(page["id"], lang)
+            if base_rev != current:
+                raise WikiRevisionConflictError(
+                    f"base_rev={base_rev} 与 {lang} 当前 rev_no={current} 不符"
+                )
+            page = self._apply_update(
+                page, content, lang, summary, author_uid, commit=False
             )
-        page = self._apply_update(page, content, lang, summary, author_uid)
-        if disambig is not None:
-            self._conn.execute(
-                f"UPDATE {self.TABLE_NAME} SET disambig = ? WHERE id = ?",
-                (1 if disambig else 0, page["id"]),
-            )
-            self._conn.commit()
-            page = self.get_page_by_id(page["id"])
+            if disambig is not None:
+                self._conn.execute(
+                    f"UPDATE {self.TABLE_NAME} SET disambig = ? WHERE id = ?",
+                    (1 if disambig else 0, page["id"]),
+                )
+                page = self.get_page_by_id(page["id"])
         self.rebuild_auto_disambig()  # 标题变更可能引发/消除歧义
         self._sync_fts()
         return page
@@ -779,26 +892,78 @@ class WikiDatabase(UserDatabase):
 
     def delete_page(self, slug: str) -> bool:
         """删除页面及其全部修订；存在子页面时抛 :class:`WikiPageHasChildrenError`。"""
-        page = self.get_page(slug)
-        if page is None:
-            raise WikiPageNotFoundError(f"页面 {slug!r} 不存在")
-        prefix = _escape_like(page["slug"]) + "/%"
-        child = self._conn.execute(
-            f"SELECT id FROM {self.TABLE_NAME} WHERE slug LIKE ? ESCAPE '\\' LIMIT 1",
-            (prefix,),
-        ).fetchone()
-        if child is not None:
-            raise WikiPageHasChildrenError(f"页面 {slug!r} 存在子页面，禁止删除")
-        self._conn.execute(
-            f"DELETE FROM {self.REVISION_TABLE_NAME} WHERE page_id = ?", (page["id"],)
-        )
-        self._conn.execute(
-            f"DELETE FROM {self.TABLE_NAME} WHERE id = ?", (page["id"],)
-        )
-        self._conn.commit()
+        with self._write_transaction():
+            page = self.get_page(slug)
+            if page is None:
+                raise WikiPageNotFoundError(f"页面 {slug!r} 不存在")
+            prefix = _escape_like(page["slug"]) + "/%"
+            child = self._conn.execute(
+                f"SELECT id FROM {self.TABLE_NAME} WHERE slug LIKE ? ESCAPE '\\' LIMIT 1",
+                (prefix,),
+            ).fetchone()
+            if child is not None:
+                raise WikiPageHasChildrenError(f"页面 {slug!r} 存在子页面，禁止删除")
+            self._conn.execute(
+                f"DELETE FROM {self.REVISION_TABLE_NAME} WHERE page_id = ?", (page["id"],)
+            )
+            self._conn.execute(
+                f"DELETE FROM {self.TABLE_NAME} WHERE id = ?", (page["id"],)
+            )
         self.rebuild_auto_disambig()  # 删除页面可能消除歧义
         self._sync_fts()
         return True
+
+    def rename_page(self, old_slug: str, new_slug: str) -> dict[str, Any]:
+        """在同一事务内把页面改名到 ``new_slug``，返回更新后的页面字典。
+
+        - 保留页面行（``min_permission`` / 作者 / 全部修订快照均不丢失），只改
+          ``slug``；不新建页面、不删除修订；
+        - 创建 ``旧 slug -> 新 slug`` 重定向，旧链接继续可用；
+        - 新 slug 已被页面占用时抛 :class:`WikiSlugExistsError`；目标被路由遮蔽
+          （保留段）时由 :func:`validate_slug` 抛 :class:`WikiSlugReservedError`；
+        - 与删除一致，存在子页面时拒绝改名（避免子页链接全部失效）。
+
+        :raises WikiPageNotFoundError / WikiSlugInvalidError / WikiSlugReservedError /
+                WikiSlugExistsError / WikiPageHasChildrenError
+        """
+        old_slug = validate_slug(old_slug)
+        new_slug = validate_slug(new_slug)
+        if old_slug == new_slug:
+            page = self.get_page(old_slug)
+            if page is None:
+                raise WikiPageNotFoundError(f"页面 {old_slug!r} 不存在")
+            return page
+        with self._write_transaction():
+            page = self.get_page(old_slug)
+            if page is None:
+                raise WikiPageNotFoundError(f"页面 {old_slug!r} 不存在")
+            if self._get_page_row(slug=new_slug) is not None:
+                raise WikiSlugExistsError(f"slug {new_slug!r} 已存在")
+            prefix = _escape_like(old_slug) + "/%"
+            child = self._conn.execute(
+                f"SELECT id FROM {self.TABLE_NAME} WHERE slug LIKE ? ESCAPE '\\' LIMIT 1",
+                (prefix,),
+            ).fetchone()
+            if child is not None:
+                raise WikiPageHasChildrenError(f"页面 {old_slug!r} 存在子页面，禁止改名")
+            self._conn.execute(
+                f"UPDATE {self.TABLE_NAME} SET slug = ? WHERE id = ?",
+                (new_slug, page["id"]),
+            )
+            # 新路径现在是真实页面：清掉可能存在的旧重定向，避免遮蔽 / 形成环
+            self._conn.execute(
+                f"DELETE FROM {self.REDIRECT_TABLE_NAME} WHERE from_slug = ?", (new_slug,)
+            )
+            now = _now()
+            self._conn.execute(
+                f"INSERT INTO {self.REDIRECT_TABLE_NAME} (from_slug, to_slug, created_at) "
+                f"VALUES (?, ?, ?) "
+                f"ON CONFLICT(from_slug) DO UPDATE SET to_slug = ?, created_at = ?",
+                (old_slug, new_slug, now, new_slug, now),
+            )
+        self.rebuild_auto_disambig()  # slug 变化影响消歧义页链接
+        self._sync_fts()
+        return self.get_page(new_slug)
 
     # ------------------------------------------------------------------
     # 重定向（页面改名后旧路径自动跳转）
@@ -924,24 +1089,27 @@ class WikiDatabase(UserDatabase):
         now = _now()
         content_col = _content_col(lang)
         title_col = _title_col(lang)
-        cursor = self._conn.execute(
-            f"INSERT INTO {self.TABLE_NAME} "
-            f"(slug, {title_col}, {content_col}, min_permission, disambig, "
-            f"author_uid, updated_by_uid, created_at, updated_at) "
-            f"VALUES (?, ?, ?, 2, 1, 0, 0, ?, ?)",
-            (slug, title, content, now, now),
-        )
-        page_id = int(cursor.lastrowid)
-        self._insert_revision(page_id, lang, 1, title, content, summary, 0)
+        with self._write_transaction():
+            cursor = self._conn.execute(
+                f"INSERT INTO {self.TABLE_NAME} "
+                f"(slug, {title_col}, {content_col}, min_permission, disambig, "
+                f"author_uid, updated_by_uid, created_at, updated_at) "
+                f"VALUES (?, ?, ?, 2, 1, 0, 0, ?, ?)",
+                (slug, title, content, now, now),
+            )
+            page_id = int(cursor.lastrowid)
+            self._insert_revision(
+                page_id, lang, 1, title, content, summary, 0, commit=False
+            )
         return self.get_page_by_id(page_id)
 
     def _delete_page_raw(self, page_id: int) -> None:
         """直接删除页面与修订（绕过 delete_page，避免递归触发重建）。"""
-        self._conn.execute(
-            f"DELETE FROM {self.REVISION_TABLE_NAME} WHERE page_id = ?", (page_id,)
-        )
-        self._conn.execute(f"DELETE FROM {self.TABLE_NAME} WHERE id = ?", (page_id,))
-        self._conn.commit()
+        with self._write_transaction():
+            self._conn.execute(
+                f"DELETE FROM {self.REVISION_TABLE_NAME} WHERE page_id = ?", (page_id,)
+            )
+            self._conn.execute(f"DELETE FROM {self.TABLE_NAME} WHERE id = ?", (page_id,))
 
     def rebuild_auto_disambig(self) -> dict[str, int]:
         """自动构建 / 更新 / 清理系统消歧义页（作者 uid 0），返回统计。
@@ -1190,19 +1358,22 @@ class WikiDatabase(UserDatabase):
         return self._row_to_dict(row)
 
     def restore_revision(self, page_id: int, rev_id: int, author_uid: int) -> dict[str, Any]:
-        """把指定修订的内容恢复为该页面对应语言的新修订。
+        """把指定修订的内容恢复为该页面对应语言的新修订（事务内 check + insert）。
 
         :raises WikiPageNotFoundError / WikiRevisionNotFoundError
         """
-        page = self.get_page_by_id(page_id)
-        if page is None:
-            raise WikiPageNotFoundError(f"页面 id={page_id} 不存在")
-        revision = self.get_revision(rev_id)
-        if revision is None or int(revision["page_id"]) != int(page_id):
-            raise WikiRevisionNotFoundError(f"修订 id={rev_id} 不存在")
-        lang = validate_lang(revision["lang"])
-        summary = f"Restored to rev {revision['rev_no']}"
-        return self._apply_update(page, revision["content"], lang, summary, author_uid)
+        with self._write_transaction():
+            page = self.get_page_by_id(page_id)
+            if page is None:
+                raise WikiPageNotFoundError(f"页面 id={page_id} 不存在")
+            revision = self.get_revision(rev_id)
+            if revision is None or int(revision["page_id"]) != int(page_id):
+                raise WikiRevisionNotFoundError(f"修订 id={rev_id} 不存在")
+            lang = validate_lang(revision["lang"])
+            summary = f"Restored to rev {revision['rev_no']}"
+            return self._apply_update(
+                page, revision["content"], lang, summary, author_uid, commit=False
+            )
 
     # ------------------------------------------------------------------
     # 键值接口（以 slug 为 key；仅保留只读语义）

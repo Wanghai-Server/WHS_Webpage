@@ -34,6 +34,8 @@ CONFIG_FILE = "mcdr2web.json"
 DEFAULT_CONFIG: dict[str, Any] = {
     "ws_host": "127.0.0.1",
     "ws_port": 8765,
+    # 与后端 data/config.json 的 ws_token 一致；留空时后端会拒绝连接
+    "ws_token": "",
     # TPS/MSPT 主动上报间隔（秒）：通过 RCON 执行 `tick query` 采集后上报后端
     "tps_report_interval": 300,
 }
@@ -249,6 +251,21 @@ async def _main_loop() -> None:
             server_interface.logger.info(f"[{PLUGIN_ID}] 正在连接后端 WS 服务 {url} ...")
         try:
             async with websockets.connect(url) as conn:
+                # 先完成 token 鉴权握手：后端要求第一条消息是带正确 token 的 hello
+                await conn.send(json.dumps({
+                    "type": "hello",
+                    "token": str(config.get("ws_token") or ""),
+                }, ensure_ascii=False))
+                raw = await asyncio.wait_for(conn.recv(), timeout=10)
+                try:
+                    ack = json.loads(raw)
+                except (json.JSONDecodeError, TypeError):
+                    ack = {}
+                if not isinstance(ack, dict) or ack.get("type") != "hello_ack" or not ack.get("ok"):
+                    raise ConnectionError(
+                        "后端 WS 鉴权失败：请检查 mcdr2web.json 与后端 data/config.json 的 "
+                        "ws_token 是否一致（后端未配置 ws_token 时 WS 服务不会启动）"
+                    )
                 connected = True
                 if state != "connected":
                     server_interface.logger.info(f"[{PLUGIN_ID}] 已连接后端 WS 服务")
@@ -474,7 +491,12 @@ def register_commands(server: PluginServerInterface) -> None:
     builder = SimpleCommandBuilder()
     builder.command(f"!!{PLUGIN_ID} ping", cmd_ping)
     builder.command(f"!!{PLUGIN_ID} status", cmd_status)
-    builder.register(server)
+    try:
+        builder.register(server)
+    except Exception as exc:  # noqa: BLE001 - 重载时 MCDR 不会清理已注册指令
+        # MCDR 在插件卸载后仍保留已注册的指令树：插件重载时再次注册会抛重复注册异常。
+        # 这里降级为告警，绝不能让它中断 on_load 后续的 WS 连接线程启动。
+        server.logger.warning(f"[{PLUGIN_ID}] 指令注册失败（可能已注册过，忽略）：{exc}")
 
 
 def cmd_ping(src: CommandSource) -> None:
@@ -503,13 +525,17 @@ def on_load(server: PluginServerInterface, prev_module: Any) -> None:
         echo_in_console=False,
     )
     send_queue = asyncio.Queue()
-    register_commands(server)
+    # 先记日志：即使后续注册 / 建线程失败，也能在日志里确认插件走到了 on_load
     server.logger.info(
         f"[{PLUGIN_ID}] 已加载，WS 目标 ws://{config['ws_host']}:{config['ws_port']}"
     )
-    main_loop_future = asyncio.run_coroutine_threadsafe(_main_loop(), _mcdr_event_loop(server))
-    # 周期 TPS/MSPT 上报循环（RCON tick query）
-    tps_loop_future = asyncio.run_coroutine_threadsafe(_tps_report_loop(), _mcdr_event_loop(server))
+    register_commands(server)
+    try:
+        main_loop_future = asyncio.run_coroutine_threadsafe(_main_loop(), _mcdr_event_loop(server))
+        # 周期 TPS/MSPT 上报循环（RCON tick query）
+        tps_loop_future = asyncio.run_coroutine_threadsafe(_tps_report_loop(), _mcdr_event_loop(server))
+    except Exception as exc:  # noqa: BLE001 - 后台任务启动失败不应让插件加载失败
+        server.logger.error(f"[{PLUGIN_ID}] 启动后台任务失败：{type(exc).__name__}: {exc}")
 
 
 def on_unload(server: PluginServerInterface) -> None:

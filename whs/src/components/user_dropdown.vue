@@ -8,7 +8,7 @@ import { useDialogBox } from '../composables/useDialogBox'
 
 const { t } = useI18n()
 const router = useRouter()
-const { state, clearAuth } = useAuth()
+const { state, logout } = useAuth()
 const dialogBox = useDialogBox()
 
 const user = computed(() => state.user)
@@ -51,7 +51,7 @@ async function signOut() {
     danger: true,
   })
   if (!ok) return
-  clearAuth()
+  await logout()
   router.push('/')
 }
 </script>

@@ -21,6 +21,15 @@ router = APIRouter()
 # 管理员权限阈值（3=admin 4=owner）
 _ADMIN_PERMISSION = 3
 
+# sqlite3 的 INTEGER 上限；超出范围在绑定参数时会抛 OverflowError（→ 500），
+# 因此在访问数据库前统一拦截，按「反馈不存在」返回 404。
+MAX_SQLITE_ID = 2**63 - 1
+
+
+def _valid_sqlite_id(value: int) -> bool:
+    """id 是否在 sqlite3 INTEGER 可绑定范围内（1..2**63-1）。"""
+    return 1 <= value <= MAX_SQLITE_ID
+
 
 def _author_name(uid: int) -> str:
     """把 uid 解析为展示名称（昵称优先，其次用户名；找不到返回空串）。"""
@@ -85,6 +94,8 @@ def feedback_list(
 @router.get("/api/feedback/{feedback_id}")
 def feedback_detail(feedback_id: int, user: dict | None = Depends(get_current_user)):
     """反馈详情（公开）：包含评论列表与当前浏览者的操作权限标记。"""
+    if not _valid_sqlite_id(feedback_id):
+        return _error_response("feedback_not_found", 404)
     feedback = feedback_db.get_feedback(feedback_id)
     if feedback is None:
         return _error_response("feedback_not_found", 404)
@@ -132,6 +143,8 @@ def feedback_update(
     """编辑反馈（仅作者本人）：{title, content, category}。"""
     if user is None:
         return _error_response("unauthorized", 401)
+    if not _valid_sqlite_id(feedback_id):
+        return _error_response("feedback_not_found", 404)
     feedback = feedback_db.get_feedback(feedback_id)
     if feedback is None:
         return _error_response("feedback_not_found", 404)
@@ -154,6 +167,8 @@ def feedback_delete(feedback_id: int, user: dict | None = Depends(get_current_us
     """删除反馈（作者本人或管理员），评论一并删除。"""
     if user is None:
         return _error_response("unauthorized", 401)
+    if not _valid_sqlite_id(feedback_id):
+        return _error_response("feedback_not_found", 404)
     feedback = feedback_db.get_feedback(feedback_id)
     if feedback is None:
         return _error_response("feedback_not_found", 404)
@@ -172,6 +187,8 @@ def feedback_add_comment(
     """发表评论（需登录）：{content}。"""
     if user is None:
         return _error_response("unauthorized", 401)
+    if not _valid_sqlite_id(feedback_id):
+        return _error_response("feedback_not_found", 404)
     err = _validate_string_fields(payload, "content")
     if err is not None:
         return err
@@ -194,6 +211,8 @@ def feedback_set_status(
         return _error_response("unauthorized", 401)
     if not _is_admin(user):
         return _error_response("permission_denied", 403)
+    if not _valid_sqlite_id(feedback_id):
+        return _error_response("feedback_not_found", 404)
     err = _validate_string_fields(payload, "status")
     if err is not None:
         return err

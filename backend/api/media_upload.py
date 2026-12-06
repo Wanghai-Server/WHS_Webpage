@@ -11,6 +11,7 @@ import mimetypes
 import re
 import uuid
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi.responses import FileResponse
 
@@ -83,12 +84,39 @@ def save_upload(directory: Path, data: bytes, ext: str) -> str:
     return name
 
 
+def inline_content_disposition(filename: str) -> str:
+    """构造内联展示的 ``Content-Disposition``（文件名对非 ASCII 安全）。
+
+    - 先给出 ASCII 回退文件名（去掉控制字符 / 引号等会破坏响应头的字符）；
+    - 再用 RFC 5987 ``filename*=UTF-8''...`` 携带完整文件名，避免中文 /
+      特殊字符导致响应头解析失败或乱码。
+    """
+    name = original_name(filename)
+    cleaned = re.sub(r'[\x00-\x1f\x7f"\\;]', "_", name).strip() or "file"
+    fallback = cleaned.encode("ascii", "ignore").decode("ascii").strip()
+    if not fallback or fallback.startswith("."):
+        # 文件名全部是非 ASCII 时，保留扩展名作为回退（如 file.mp4）
+        suffix = Path(cleaned).suffix
+        if re.fullmatch(r"\.[A-Za-z0-9]{1,16}", suffix or "") is None:
+            suffix = ""
+        fallback = f"file{suffix}"
+    encoded = quote(cleaned, safe="")
+    return f'inline; filename="{fallback}"; filename*=UTF-8\'\'{encoded}'
+
+
 def serve_upload(directory: Path, filename: str, not_found_code: str):
-    """读取已上传文件（公开）；非法文件名 / 文件不存在时返回结构化 404。"""
+    """读取已上传文件（公开）；非法文件名 / 文件不存在时返回结构化 404。
+
+    公开读取加固：显式声明 ``nosniff`` 禁止浏览器 MIME 嗅探，并以安全的
+    内联文件名返回（音视频 / 图片可继续在 Markdown 中直接播放）。
+    """
     if UPLOAD_NAME_RE.fullmatch(filename or "") is None:
         return _error_response(not_found_code, 404)
     path = directory / filename
     if not path.is_file():
         return _error_response(not_found_code, 404)
     media = mimetypes.guess_type(filename)[0] or "application/octet-stream"
-    return FileResponse(path, media_type=media)
+    response = FileResponse(path, media_type=media)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Disposition"] = inline_content_disposition(filename)
+    return response

@@ -9,7 +9,7 @@
 
 import json
 
-from fastapi import APIRouter, Body, Header
+from fastapi import APIRouter, Body, Header, Request
 from fastapi.responses import JSONResponse
 
 from data import read_config
@@ -113,9 +113,9 @@ def _current_payload() -> dict:
 
 
 @router.get("/api/map/transit")
-def transit_current(authorization: str = Header(None)):
+def transit_current(request: Request, authorization: str = Header(None)):
     """当前版本（公开）。"""
-    user = get_current_user(authorization)
+    user = get_current_user(request, authorization)
     payload = dict(_current_payload())
     payload["can_edit"] = _permission(user) >= _EDIT_PERMISSION
     payload["can_force"] = _permission(user) >= _FORCE_PERMISSION
@@ -148,9 +148,9 @@ def transit_versions():
 
 
 @router.get("/api/map/transit/versions/{version_id}")
-def transit_version(version_id: str, authorization: str = Header(None)):
+def transit_version(version_id: str, request: Request, authorization: str = Header(None)):
     """单个版本内容（≥3）：回退预览 / 版本对比用。"""
-    user = get_current_user(authorization)
+    user = get_current_user(request, authorization)
     if user is None:
         return _error("unauthorized", 401)
     if _permission(user) < _EDIT_PERMISSION:
@@ -178,9 +178,9 @@ def transit_version(version_id: str, authorization: str = Header(None)):
 
 
 @router.get("/api/map/transit/diff")
-def transit_diff(from_version: str, to_version: str, authorization: str = Header(None)):
+def transit_diff(from_version: str, to_version: str, request: Request, authorization: str = Header(None)):
     """两个版本的结构化差异（≥3）。"""
-    user = get_current_user(authorization)
+    user = get_current_user(request, authorization)
     if user is None:
         return _error("unauthorized", 401)
     if _permission(user) < _EDIT_PERMISSION:
@@ -197,9 +197,9 @@ def transit_diff(from_version: str, to_version: str, authorization: str = Header
 
 
 @router.post("/api/map/transit/validate")
-def transit_validate(payload: dict = Body(...), authorization: str = Header(None)):
+def transit_validate(request: Request, payload: dict = Body(...), authorization: str = Header(None)):
     """干跑校验，不落盘（≥3）。"""
-    user = get_current_user(authorization)
+    user = get_current_user(request, authorization)
     if user is None:
         return _error("unauthorized", 401)
     if _permission(user) < _EDIT_PERMISSION:
@@ -218,9 +218,9 @@ def transit_validate(payload: dict = Body(...), authorization: str = Header(None
 
 
 @router.post("/api/map/transit")
-def transit_submit(payload: dict = Body(...), authorization: str = Header(None)):
+def transit_submit(request: Request, payload: dict = Body(...), authorization: str = Header(None)):
     """提交新版本（≥3；冲突 409；force 强制并入仅 ≥4）。"""
-    user = get_current_user(authorization)
+    user = get_current_user(request, authorization)
     if user is None:
         return _error("unauthorized", 401)
     if _permission(user) < _EDIT_PERMISSION:
@@ -270,9 +270,9 @@ def transit_submit(payload: dict = Body(...), authorization: str = Header(None))
 
 
 @router.post("/api/map/transit/rollback")
-def transit_rollback(payload: dict = Body(...), authorization: str = Header(None)):
+def transit_rollback(request: Request, payload: dict = Body(...), authorization: str = Header(None)):
     """回退到指定版本（≥3）；生成新版本，历史保留。"""
-    user = get_current_user(authorization)
+    user = get_current_user(request, authorization)
     if user is None:
         return _error("unauthorized", 401)
     if _permission(user) < _EDIT_PERMISSION:

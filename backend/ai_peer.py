@@ -6,6 +6,7 @@
 """
 import asyncio
 import json
+import os
 import uuid
 from typing import Any
 
@@ -13,6 +14,7 @@ import websockets
 from websockets.exceptions import ConnectionClosed
 
 from data import read_config
+from security import parse_bool
 
 # config.json 中 gamesai 段的默认值；已有配置文件缺字段时逐项回退到这里。
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -32,6 +34,11 @@ REQUIRED_FEATURES = ("ai_stream", "session_api")
 
 # 握手阶段连接失败后的重连间隔上限（秒）。
 MAX_RECONNECT_DELAY = 30.0
+
+# 每条流在本地的 SSE 事件队列上限：慢消费者不能无限占用后端内存（P-5）。
+STREAM_QUEUE_MAXSIZE = 256
+# 队列溢出时注入的终止事件错误码；api/ai.py 会映射为 ai_stream_too_large。
+STREAM_QUEUE_OVERFLOW_ERROR = "stream_too_large"
 
 
 class AiPeerError(Exception):
@@ -107,6 +114,8 @@ class GamesAIPeer:
         self._last_error = ""
         self._pending: dict[str, asyncio.Future] = {}
         self._streams: dict[str, asyncio.Queue] = {}
+        # 已因本地队列溢出而终止的流；后续事件直接丢弃，避免反复排队
+        self._overflowed_streams: set[str] = set()
         # (uid, 前端 chat_id) -> hub stream_id；按用户隔离，避免多用户 / 多标签页互相覆盖
         self._chat_streams: dict[tuple[int, str], str] = {}
         # 延迟到事件循环存在时创建，避免在模块导入阶段绑定到错误的 loop
@@ -117,7 +126,8 @@ class GamesAIPeer:
     # ------------------------------------------------------------------
     @property
     def enabled(self) -> bool:
-        return bool(self._config.get("enabled"))
+        # 严格布尔：即使配置未经过 start() 解析，字符串 "false" 也不能视为启用
+        return parse_bool(self._config.get("enabled"), False)
 
     @property
     def available(self) -> bool:
@@ -127,6 +137,16 @@ class GamesAIPeer:
     @property
     def stream_idle_timeout(self) -> float:
         return float(self._config.get("stream_idle_timeout") or 180.0)
+
+    def _resolve_token(self) -> str:
+        """解析 token：config.json 优先，为空时回退环境变量 WHS_GAMESAI_TOKEN。
+
+        只返回 token 本身，调用方不得把它写进日志或状态接口。
+        """
+        token = str(self._config.get("token") or "").strip()
+        if token:
+            return token
+        return os.environ.get("WHS_GAMESAI_TOKEN", "").strip()
 
     def status(self) -> dict:
         """供 /api/ai/status 使用的只读状态，不含 token。"""
@@ -143,10 +163,21 @@ class GamesAIPeer:
     # 生命周期（由 main.py 的 lifespan 调用）
     # ------------------------------------------------------------------
     async def start(self) -> None:
-        """读取配置并启动常驻连接任务；未启用时直接返回。"""
-        raw = read_config() or {}
-        raw_gamesai = raw.get("gamesai")
-        self._config = _merge_config(raw_gamesai)
+        """读取配置并启动常驻连接任务；未启用或配置异常时直接返回。
+
+        AI 是附加能力：配置类型错误、布尔值写法异常等情况只记录清晰错误并跳过
+        连接，绝不让异常冒泡到 lifespan 拖垮整站（P-10）。
+        """
+        try:
+            raw = read_config() or {}
+            if not isinstance(raw, dict):
+                raise TypeError(f"config.json 顶层应为 JSON 对象，实际为 {type(raw).__name__}")
+            raw_gamesai = raw.get("gamesai")
+        except Exception as exc:  # noqa: BLE001 - 配置读取失败不应阻断站点启动
+            self._config = dict(DEFAULT_CONFIG)
+            self._last_error = "读取 gamesai 配置失败"
+            print(f"[gamesai] 读取配置失败，AI 功能不可用：{type(exc).__name__}: {exc}", flush=True)
+            return
         if raw_gamesai is None:
             print(
                 "[gamesai] config.json 缺少 gamesai 段，按未启用处理；"
@@ -154,13 +185,49 @@ class GamesAIPeer:
                 flush=True,
             )
             return
+        if not isinstance(raw_gamesai, dict):
+            self._config = dict(DEFAULT_CONFIG)
+            self._last_error = "config.json 的 gamesai 段格式错误"
+            print(
+                f"[gamesai] config.json 的 gamesai 段应为 JSON 对象，实际为 "
+                f"{type(raw_gamesai).__name__}；已跳过连接，AI 功能保持关闭",
+                flush=True,
+            )
+            return
+        self._config = _merge_config(raw_gamesai)
+        # 严格布尔解析：字符串 "false" / "0" 不能被当成 True（P-10）
+        raw_enabled = self._config.get("enabled")
+        self._config["enabled"] = parse_bool(raw_enabled, False)
         if not self.enabled:
-            print("[gamesai] 未启用（config.json 的 gamesai.enabled 为 false）", flush=True)
+            if not isinstance(raw_enabled, bool) and raw_enabled is not None:
+                print(
+                    f"[gamesai] gamesai.enabled 的值 {raw_enabled!r} "
+                    "按严格布尔解析为 false；跳过连接",
+                    flush=True,
+                )
+            else:
+                print("[gamesai] 未启用（config.json 的 gamesai.enabled 为 false）", flush=True)
             return
         if not str(self._config.get("url") or "").strip():
             self._last_error = "hub 地址为空"
             print("[gamesai] 未配置 hub 地址，跳过连接", flush=True)
             return
+        # token 支持环境变量：配置文件为空时回退 WHS_GAMESAI_TOKEN；
+        # 两者都为空才按未授权处理（以 enroll 模式连接），且绝不打印 token。
+        if not str(self._config.get("token") or "").strip():
+            resolved_token = self._resolve_token()
+            if resolved_token:
+                self._config["token"] = resolved_token
+                print(
+                    "[gamesai] gamesai.token 为空，已使用环境变量 WHS_GAMESAI_TOKEN",
+                    flush=True,
+                )
+            else:
+                print(
+                    "[gamesai] 未配置 gamesai.token，也未设置环境变量 WHS_GAMESAI_TOKEN；"
+                    "将以 enroll 模式连接 hub 等待签发 token",
+                    flush=True,
+                )
         # token 为空时仍然启动：先以 enroll 模式向 hub 登记，等运维签发 token 后再重启
         self._stopping = False
         if self._send_lock is None:
@@ -228,7 +295,7 @@ class GamesAIPeer:
         之后才能用 ``!!gamesai node token whs_webpage`` 签发。
         """
         url = str(self._config.get("url") or "").strip()
-        token = str(self._config.get("token") or "").strip()
+        token = self._resolve_token()
         app = str(self._config.get("app") or "whs_webpage")
         server = str(self._config.get("server") or app)
         async with websockets.connect(
@@ -309,7 +376,43 @@ class GamesAIPeer:
             key = str(data.get("client_request_id") or "")
             queue = self._streams.get(key)
             if queue is not None:
-                queue.put_nowait(data)
+                self._put_stream_event(key, queue, data)
+
+    def _put_stream_event(self, key: str, queue: asyncio.Queue, item: dict) -> None:
+        """向流队列投递事件；满时终止该流，绝不在事件循环里阻塞等待。"""
+        if key in self._overflowed_streams:
+            return
+        try:
+            queue.put_nowait(item)
+        except asyncio.QueueFull:
+            self._overflow_stream(key, queue)
+
+    def _overflow_stream(self, key: str, queue: asyncio.Queue) -> None:
+        """处理本地队列溢出：丢弃后续事件，并注入一条终止事件让消费者结束。
+
+        队列满时丢弃最旧的一条事件腾出位置；终止事件带 ``cancel_upstream``，
+        由 api/ai.py 通知 hub 停止本轮，避免继续消耗 LLM 额度。
+        """
+        if key in self._overflowed_streams:
+            return
+        self._overflowed_streams.add(key)
+        print(f"[gamesai] 流 {key} 的本地事件队列已满，丢弃后续事件并中止本轮", flush=True)
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+        try:
+            queue.put_nowait(
+                {
+                    "kind": "end",
+                    "ok": False,
+                    "error": STREAM_QUEUE_OVERFLOW_ERROR,
+                    "cancel_upstream": True,
+                }
+            )
+        except asyncio.QueueFull:
+            # 理论上不会发生（刚腾出一格）；保持非阻塞，最坏情况由空闲超时兜底
+            pass
 
     def _fail_pending(self, code: str, message: str) -> None:
         """连接断开时唤醒所有等待中的请求，避免调用方一直等到超时。"""
@@ -317,8 +420,8 @@ class GamesAIPeer:
             if not future.done():
                 future.set_exception(AiPeerError(code, message, retryable=True))
         self._pending.clear()
-        for queue in list(self._streams.values()):
-            queue.put_nowait({"kind": "end", "ok": False, "error": message})
+        for key, queue in list(self._streams.items()):
+            self._put_stream_event(key, queue, {"kind": "end", "ok": False, "error": message})
 
     # ------------------------------------------------------------------
     # 请求 / 流
@@ -359,13 +462,15 @@ class GamesAIPeer:
         return result if isinstance(result, dict) else {}
 
     def open_stream(self, client_request_id: str) -> asyncio.Queue:
-        """为一次提问注册事件队列；同一 client_request_id 会被覆盖。"""
-        queue: asyncio.Queue = asyncio.Queue()
+        """为一次提问注册有界事件队列；同一 client_request_id 会被覆盖。"""
+        queue: asyncio.Queue = asyncio.Queue(maxsize=STREAM_QUEUE_MAXSIZE)
         self._streams[client_request_id] = queue
+        self._overflowed_streams.discard(client_request_id)
         return queue
 
     def close_stream(self, client_request_id: str) -> None:
         self._streams.pop(client_request_id, None)
+        self._overflowed_streams.discard(client_request_id)
 
     def bind_chat(self, uid: int, chat_id: str, stream_id: str) -> None:
         """记录 (uid, chat_id) -> hub stream_id，供取消接口使用。"""

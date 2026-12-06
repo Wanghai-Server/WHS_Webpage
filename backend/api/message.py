@@ -13,6 +13,15 @@ router = APIRouter()
 MESSAGE_TITLE_MAX = 100
 MESSAGE_CONTENT_MAX = 20000
 
+# sqlite3 的 INTEGER 上限；超出范围在绑定参数时会抛 OverflowError（→ 500），
+# 因此在访问数据库前统一拦截，按「消息不存在」返回 404。
+MAX_SQLITE_ID = 2**63 - 1
+
+
+def _valid_sqlite_id(value: int) -> bool:
+    """id 是否在 sqlite3 INTEGER 可绑定范围内（1..2**63-1）。"""
+    return 1 <= value <= MAX_SQLITE_ID
+
 
 def _localized_field(value, max_length: int) -> tuple[str, str]:
     """把 ``{zh, en}``（或旧版字符串）解析为 (中文, 英文) 并截断。
@@ -81,10 +90,19 @@ def message_unread_count(user: dict | None = Depends(get_current_user)):
 
 @router.post("/api/message/{message_id}/read")
 def mark_message_read(message_id: int, user: dict | None = Depends(get_current_user)):
-    """把当前用户标记为该消息已读（幂等）。"""
+    """把当前用户标记为该消息已读（幂等）。
+
+    只允许系统消息或定向给本人的消息；不存在、越界或不属于本人的消息统一返回
+    404，避免通过 id 枚举其他用户的消息。
+    """
     if user is None:
         return _error_response("unauthorized", 401)
-    if message_db.get_message(message_id) is None:
+    if not _valid_sqlite_id(message_id):
+        return _error_response("message_not_found", 404)
+    message = message_db.get_message(message_id)
+    if message is None:
+        return _error_response("message_not_found", 404)
+    if message.get("scope") != "system" and message.get("target_uid") != user["uid"]:
         return _error_response("message_not_found", 404)
     message_db.add_read_user(message_id, user["uid"])
     return {"success": True, "is_read": True}
@@ -132,6 +150,8 @@ def edit_message(message_id: int, payload: dict = Body(...), user: dict | None =
         return _error_response("unauthorized", 401)
     if (user.get("permission") or 0) < 3:
         return _error_response("permission_denied", 403)
+    if not _valid_sqlite_id(message_id):
+        return _error_response("message_not_found", 404)
     msg = message_db.get_message(message_id)
     if msg is None:
         return _error_response("message_not_found", 404)
@@ -156,6 +176,8 @@ def delete_message(message_id: int, user: dict | None = Depends(get_current_user
         return _error_response("unauthorized", 401)
     if (user.get("permission") or 0) < 3:
         return _error_response("permission_denied", 403)
+    if not _valid_sqlite_id(message_id):
+        return _error_response("message_not_found", 404)
     msg = message_db.get_message(message_id)
     if msg is None:
         return _error_response("message_not_found", 404)
@@ -173,6 +195,8 @@ def user_message(user_id: str, user: dict | None = Depends(get_current_user)):
     try:
         uid = int(user_id)
     except (TypeError, ValueError):
+        return _error_response("message_not_found", 404)
+    if not _valid_sqlite_id(uid):
         return _error_response("message_not_found", 404)
     if uid != user["uid"] and (user.get("permission") or 0) < 3:
         return _error_response("permission_denied", 403)
