@@ -60,6 +60,17 @@ export async function fetchAiAccounts(token) {
   }
 }
 
+/** 当前游戏账号的 AI 会话（hub 每账号一条，内含多轮对话）。 */
+export async function fetchAiSession(token, account, signal) {
+  const query = encodeURIComponent(account || '')
+  const res = await fetch(`/api/ai/sessions?account=${query}`, {
+    headers: authHeaders(token),
+    signal,
+  })
+  if (!res.ok) throw await readError(res)
+  return res.json()
+}
+
 function parseFrame(chunk, onEvent) {
   let event = 'message'
   const dataLines = []

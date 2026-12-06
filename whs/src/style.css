@@ -124,6 +124,25 @@ body {
   }
 }
 
+/* 小弹层通用动画（导航栏用户菜单、AI 账号设置等）：淡入 + 上移 6px + 轻微缩小 */
+.dropdown-enter-active,
+.dropdown-leave-active {
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.dropdown-enter-from,
+.dropdown-leave-to {
+  opacity: 0;
+  transform: translateY(-6px) scale(0.96);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dropdown-enter-active,
+  .dropdown-leave-active {
+    transition: none;
+  }
+}
+
 /* 全局确认框（dialog_box.vue）：长标题 + 多行消息兜底，超高时面板内部滚动，保证操作按钮始终可见 */
 .dialog-box {
   max-height: 80vh;
