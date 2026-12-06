@@ -403,8 +403,7 @@ button.gs-toggle > svg {
   .dialog-fade-leave-active .publish-dialog,
   .dialog-fade-enter-active .message-box,
   .dialog-fade-leave-active .message-box,
-  .dialog-fade-enter-active .ai-chat.mode-popup,
-  .dialog-fade-leave-active .ai-chat.mode-popup,
+  /* AI 悬浮窗保持面板淡入缩放，不参与移动端底部抽屉动效 */
   .dialog-fade-enter-active .detail-box,
   .dialog-fade-leave-active .detail-box,
   .dialog-fade-enter-active .panel,
@@ -433,8 +432,6 @@ button.gs-toggle > svg {
   .dialog-fade-leave-to .publish-dialog,
   .dialog-fade-enter-from .message-box,
   .dialog-fade-leave-to .message-box,
-  .dialog-fade-enter-from .ai-chat.mode-popup,
-  .dialog-fade-leave-to .ai-chat.mode-popup,
   .dialog-fade-enter-from .detail-box,
   .dialog-fade-leave-to .detail-box,
   .dialog-fade-enter-from .panel,

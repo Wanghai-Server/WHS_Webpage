@@ -16,7 +16,7 @@ from online_player_api import get_player_list, is_online
 
 PLUGIN_METADATA = {
     "id": "mcdr2web",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "name": "MCDR to Web",
     "description": {
         "zh_cn": "将 Minecraft 服务器（MCDReforged）与望海官网打通：上报服务器状态与在线玩家，同步白名单。",
@@ -249,8 +249,16 @@ async def _main_loop() -> None:
     while True:
         if state != "offline":
             server_interface.logger.info(f"[{PLUGIN_ID}] 正在连接后端 WS 服务 {url} ...")
+        recv_task: asyncio.Task | None = None
+        send_task: asyncio.Task | None = None
         try:
-            async with websockets.connect(url) as conn:
+            # 显式设置 ping：半开连接也能在 ~40s 内被 websockets 检测并进入重连
+            async with websockets.connect(
+                url,
+                ping_interval=20,
+                ping_timeout=20,
+                close_timeout=5,
+            ) as conn:
                 # 先完成 token 鉴权握手：后端要求第一条消息是带正确 token 的 hello
                 await conn.send(json.dumps({
                     "type": "hello",
@@ -270,8 +278,32 @@ async def _main_loop() -> None:
                 if state != "connected":
                     server_interface.logger.info(f"[{PLUGIN_ID}] 已连接后端 WS 服务")
                 state = "connected"
-                await asyncio.gather(_recv_loop(conn), _send_loop(conn))
-                # 会话正常结束（例如后端主动关闭）：按断线处理，下方统一记录
+
+                recv_task = asyncio.create_task(_recv_loop(conn))
+                send_task = asyncio.create_task(_send_loop(conn))
+                try:
+                    done, unfinished = await asyncio.wait(
+                        {recv_task, send_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    # 任一循环结束（包括后端正常关闭导致的 recv 正常返回）都必须
+                    # 取消另一个循环，否则 gather 会一直等待 send_loop，永远不重连。
+                    for task in (recv_task, send_task):
+                        if task is not None and not task.done():
+                            task.cancel()
+                    await asyncio.gather(
+                        *(task for task in (recv_task, send_task) if task is not None),
+                        return_exceptions=True,
+                    )
+
+                for task in done:
+                    exc = task.exception()
+                    if exc is not None:
+                        raise exc
+                # recv 正常结束（后端关闭连接）也走下面的 else 分支重连
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             if state != "offline":
                 server_interface.logger.warning(
@@ -287,6 +319,11 @@ async def _main_loop() -> None:
             state = "offline"
         finally:
             connected = False
+            # 连接期间发出的请求不能一直等到超时；立即让调用方拿到明确错误。
+            for future in list(pending.values()):
+                if not future.done():
+                    future.set_exception(ConnectionError("后端 WS 连接已断开"))
+            pending.clear()
         await asyncio.sleep(RECONNECT_DELAY)
 
 
