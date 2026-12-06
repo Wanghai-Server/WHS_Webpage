@@ -17,8 +17,11 @@
 数据层抛出的 :class:`WikiDatabaseError`（如 slug 冲突、乐观锁冲突、子页删除）
 由 main.py 注册的全局异常处理器统一翻译为结构化 + 双语错误响应。
 """
+import asyncio
 import io
 import re
+import uuid
+import zipfile
 
 from pathlib import Path
 
@@ -32,7 +35,6 @@ from api.media_upload import (
     media_type,
     original_name,
     read_upload,
-    save_upload,
     serve_upload,
     size_limit,
 )
@@ -46,7 +48,7 @@ from data.main.database.wiki_database import (
     validate_min_permission,
 )
 from main import _error_response, get_current_user, user_db, wiki_db
-from upload_store import UploadError, enforce_quota, register_upload
+from upload_store import UploadError, enforce_quota, save_upload_atomic
 
 router = APIRouter()
 
@@ -561,15 +563,11 @@ async def wiki_upload(
     if not data:
         return _error_response("wiki_upload_unsupported", 400)
     # M-9：配额必须在落盘前校验；落盘后登记到上传台账（可统计 / 删除 / 注销回收）
-    enforce_quota(user, len(data))
-    name = save_upload(WIKI_UPLOAD_DIR, data, ext)
-    register_upload(
-        user,
-        "wiki",
-        name,
-        len(data),
+    name = f"{uuid.uuid4().hex}.{ext}"
+    # 配额、落盘、台账登记在同一临界区完成（M-3）
+    save_upload_atomic(
+        user, "wiki", WIKI_UPLOAD_DIR, name, data,
         original_name=original_name(file.filename),
-        data=data,
     )
     return {
         "success": True,
@@ -594,6 +592,9 @@ def wiki_upload_file(filename: str):
 # ---------------------------------------------------------------------------
 IMPORT_EXTS = {"docx", "xlsx"}
 IMPORT_MAX_SIZE = 30 * 1024 * 1024
+# 解压后总大小/解析耗时上限：防止压缩炸弹与单文档长时间占用事件循环（L-5）
+IMPORT_MAX_UNCOMPRESSED = 120 * 1024 * 1024
+IMPORT_PARSE_TIMEOUT = 30.0
 # 表格单元格总数上限，防止超大表把响应撑爆
 IMPORT_MAX_CELLS = 20000
 
@@ -652,15 +653,11 @@ def _save_import_image(blob: bytes, ext: str, user: dict, original: str = "") ->
     """
     if ext not in IMAGE_EXTS or len(blob) > MAX_IMAGE_SIZE:
         return ""
-    enforce_quota(user, len(blob))
-    name = save_upload(WIKI_UPLOAD_DIR, blob, ext)
-    register_upload(
-        user,
-        "wiki_import",
-        name,
-        len(blob),
+    name = f"{uuid.uuid4().hex}.{ext}"
+    # 配额、落盘、台账登记在同一临界区完成（M-3）
+    save_upload_atomic(
+        user, "wiki_import", WIKI_UPLOAD_DIR, name, blob,
         original_name=original,
-        data=blob,
     )
     return f"/api/wiki/upload/{name}"
 
@@ -768,6 +765,23 @@ def _xlsx_to_markdown(raw: bytes) -> str:
         wb.close()
 
 
+def _check_import_archive(data: bytes) -> None:
+    """检查 docx/xlsx zip 的解压后总大小，防止压缩炸弹。"""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            total = sum(max(0, int(info.file_size)) for info in archive.infolist())
+    except (zipfile.BadZipFile, OSError, ValueError) as exc:
+        raise ValueError("bad_archive") from exc
+    if total > IMPORT_MAX_UNCOMPRESSED:
+        raise ValueError("too_large_archive")
+
+
+def _parse_import(data: bytes, user: dict, original: str, ext: str) -> str:
+    if ext == "docx":
+        return _docx_to_markdown(data, user, original)
+    return _xlsx_to_markdown(data)
+
+
 @router.post("/api/wiki/import")
 async def wiki_import(
     file: UploadFile = File(...),
@@ -796,21 +810,23 @@ async def wiki_import(
     # M-9：导入前的保守配额预检（内嵌图片落盘前还会逐张校验一次）
     enforce_quota(user, len(data))
     try:
-        markdown = (
-            _docx_to_markdown(data, user, original)
-            if ext == "docx"
-            else _xlsx_to_markdown(data)
+        _check_import_archive(data)
+        markdown = await asyncio.wait_for(
+            asyncio.to_thread(_parse_import, data, user, original, ext),
+            timeout=IMPORT_PARSE_TIMEOUT,
         )
+    except asyncio.TimeoutError:
+        return _error_response("wiki_import_timeout", 504)
     except ImportError:
         return _error_response("wiki_import_unavailable", 503)
     except ValueError as exc:
         if str(exc) == "too_many_cells":
             return _error_response("wiki_import_too_many_cells", 413)
+        if str(exc) == "too_large_archive":
+            return _error_response("wiki_import_uncompressed_too_large", 413)
         return _error_response("wiki_import_failed", 400)
     except UploadError:
-        # 配额不足由全局 UploadError 处理器翻译成 413 / 429
         raise
     except Exception:
-        # 损坏的压缩包、非 Office 文件等都会在这里被挡住
         return _error_response("wiki_import_failed", 400)
     return {"success": True, "markdown": markdown, "original": original}

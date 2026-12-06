@@ -2,7 +2,7 @@
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { Pencil, UserRound, Trash2, LogOut, HardDrive } from 'lucide-vue-next'
+import { Pencil, UserRound, Trash2, LogOut, HardDrive, ShieldCheck } from 'lucide-vue-next'
 import ChangePassword from './change_password.vue'
 import CancelAccount from './cancel_account.vue'
 import ManageAccounts from './manage_accounts.vue'
@@ -13,6 +13,7 @@ import { useTips } from '../composables/useTips'
 import { useDialogBox } from '../composables/useDialogBox'
 import { useHcaptchaSiteKey } from '../composables/useHcaptchaSiteKey'
 import { EMAIL_RE, useEmailCode } from '../composables/useEmailCode'
+import { fetchLoginRecords, fetchSecuritySessions, logoutAllDevices } from '../composables/security'
 
 const props = defineProps({
   user: { type: Object, required: true },
@@ -22,7 +23,7 @@ const emit = defineEmits(['saved'])
 
 const { t, locale } = useI18n()
 const router = useRouter()
-const { state: authState, fetchMe, logout: logoutSession } = useAuth()
+const { state: authState, fetchMe, logout: logoutSession, clearAuth } = useAuth()
 const { showTip } = useTips()
 const dialogBox = useDialogBox()
 const hcaptchaSiteKey = useHcaptchaSiteKey()
@@ -69,6 +70,69 @@ const showAvatarDialog = ref(false)
 const showEmailDialog = ref(false)
 const showPasswordDialog = ref(false)
 const showCancelDialog = ref(false)
+const showSecurityDialog = ref(false)
+const securityLoading = ref(false)
+const securityRevoking = ref(false)
+const securityError = ref('')
+const loginRecords = ref([])
+const securitySessions = ref([])
+
+function formatSecurityTime(value) {
+  const seconds = Number(value || 0)
+  if (!seconds) return ''
+  return new Date(seconds * 1000).toLocaleString()
+}
+
+function locationText(item) {
+  return [item.country_code, item.region, item.city].filter(Boolean).join(' / ') || '-'
+}
+
+function loginResultText(result) {
+  const key = {
+    success: 'loginSuccess',
+    failed: 'loginFailed',
+    challenged: 'loginChallenged',
+  }[result]
+  return key ? t(`settings.${key}`) : (result || '-')
+}
+
+async function openSecurityDialog() {
+  showSecurityDialog.value = true
+  securityError.value = ''
+  securityLoading.value = true
+  try {
+    const [records, sessions] = await Promise.all([
+      fetchLoginRecords(authState.token),
+      fetchSecuritySessions(authState.token),
+    ])
+    loginRecords.value = records
+    securitySessions.value = sessions
+  } catch (e) {
+    securityError.value = e.message || t('settings.securityLoadFailed')
+  } finally {
+    securityLoading.value = false
+  }
+}
+
+async function revokeAllDevices() {
+  const ok = await dialogBox.confirm({
+    title: t('settings.logoutAll'),
+    message: t('settings.logoutAllConfirm'),
+    danger: true,
+  })
+  if (!ok) return
+  securityRevoking.value = true
+  try {
+    await logoutAllDevices(authState.token)
+    clearAuth()
+    showTip('success', t('settings.logoutAllDone'))
+    router.push('/')
+  } catch (e) {
+    showTip('error', e.message || t('settings.securityLoadFailed'))
+  } finally {
+    securityRevoking.value = false
+  }
+}
 
 // 我的上传（M-9）：列表 + 配额用量 + 删除
 const uploadItems = ref([])
@@ -712,6 +776,17 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- 登录安全：登录记录 / 最近会话 / 退出所有设备 -->
+    <div v-if="user.is_self" class="settings-card load-in" style="--load-delay: 340ms">
+      <div class="setting-row">
+        <span class="row-title">{{ t('settings.security') }}</span>
+        <button class="btn modify" @click="openSecurityDialog">
+          <ShieldCheck :size="16" />
+          <span>{{ t('settings.viewSecurity') }}</span>
+        </button>
+      </div>
+    </div>
+
     <!-- 退出登录（仅本人；位于注销账号之上） -->
     <div v-if="user.is_self" class="settings-card load-in" style="--load-delay: 360ms">
       <div class="setting-row">
@@ -1033,6 +1108,50 @@ onUnmounted(() => {
 
     <!-- 注销账号对话框 -->
     <CancelAccount v-if="showCancelDialog" :uid="user.uid" @close="showCancelDialog = false" />
+      <!-- 登录安全对话框 -->
+    <Teleport to="body">
+      <Transition name="dialog-fade">
+        <div v-if="showSecurityDialog" class="dialog-overlay">
+          <div class="dialog security-dialog">
+            <h3 class="dialog-title">{{ t('settings.security') }}</h3>
+            <p v-if="securityError" class="security-error">{{ securityError }}</p>
+            <p v-if="securityLoading" class="security-loading">{{ t('settings.loading') }}</p>
+            <template v-else>
+              <section class="security-section">
+                <h4>{{ t('settings.loginRecords') }}</h4>
+                <p v-if="!loginRecords.length" class="security-empty">{{ t('settings.noLoginRecords') }}</p>
+                <ul v-else class="security-list">
+                  <li v-for="item in loginRecords" :key="item.id">
+                    <span>{{ item.ip }}</span>
+                    <span>{{ locationText(item) }}</span>
+                    <span>{{ loginResultText(item.result) }}</span>
+                    <time>{{ formatSecurityTime(item.created_at) }}</time>
+                  </li>
+                </ul>
+              </section>
+              <section class="security-section">
+                <h4>{{ t('settings.sessions') }}</h4>
+                <p v-if="!securitySessions.length" class="security-empty">{{ t('settings.noSessions') }}</p>
+                <ul v-else class="security-list">
+                  <li v-for="item in securitySessions" :key="item.id">
+                    <span>{{ item.ip }}</span>
+                    <span>{{ locationText(item) }}</span>
+                    <time>{{ formatSecurityTime(item.last_seen) }}</time>
+                  </li>
+                </ul>
+              </section>
+            </template>
+            <div class="dialog-actions">
+              <button class="btn cancel" @click="showSecurityDialog = false">{{ t('admin.cancel') }}</button>
+              <button class="btn danger" :disabled="securityRevoking" @click="revokeAllDevices">
+                <span v-if="securityRevoking" class="spinner"></span>
+                {{ t('settings.logoutAll') }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
   </section>
 </template>
 
@@ -1461,6 +1580,72 @@ onUnmounted(() => {
 }
 
 /* Markdown 编辑器弹窗：宽度足够放下标签 + 语法工具条，避免工具条换行导致高度跳动 */
+/* 登录安全对话框 */
+.security-dialog {
+  width: min(560px, 100%);
+}
+
+.security-section {
+  margin: 0 0 16px;
+}
+
+.security-section h4 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  color: var(--text-color);
+}
+
+.security-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.security-list li {
+  display: grid;
+  grid-template-columns: 1.1fr 1.4fr 0.8fr 1.2fr;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 10px;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 10px;
+  background: var(--card-color);
+  font-size: 12px;
+  color: var(--text-color);
+}
+
+.security-list time {
+  color: var(--links-color);
+  text-align: right;
+}
+
+.security-empty,
+.security-loading,
+.security-error {
+  margin: 0 0 12px;
+  font-size: 13px;
+  color: var(--links-color);
+}
+
+.security-error {
+  color: #ef4444;
+}
+
+@media (max-width: 560px) {
+  .security-list li {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .security-list time {
+    text-align: left;
+  }
+}
+
 .dialog-editor {
   width: min(760px, 100%);
 }

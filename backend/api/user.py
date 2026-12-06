@@ -96,16 +96,18 @@ def user_profile(uid: int, user: dict | None = Depends(get_current_user)):
         "fullname": target["fullname"],
         "avatar": target.get("avatar"),
         "player_name": info.get("player_name"),
-        "gender": info.get("gender"),
-        "birthday_year": info.get("birthday_year"),
-        "birthday_month": info.get("birthday_month"),
-        "birthday_day": info.get("birthday_day"),
         "profile": info.get("profile") or "",
         "followers_count": len(followers),
         "followings_count": len(followings),
         "is_self": is_self,
         "is_following": is_following,
     }
+    # 生日与性别不对未登录访客开放：否则遍历 uid 即可批量采集全站成员画像
+    if user is not None:
+        data["gender"] = info.get("gender")
+        data["birthday_year"] = info.get("birthday_year")
+        data["birthday_month"] = info.get("birthday_month")
+        data["birthday_day"] = info.get("birthday_day")
     # 仅本人或权限更高的管理者可见的敏感字段（C-2 / M-14）
     if can_manage_user(user, uid):
         data["email"] = target["email"]

@@ -34,6 +34,9 @@ const hcaptchaToken = ref('')
 const hcaptchaSiteKey = useHcaptchaSiteKey()
 const captchaRef = ref(null)
 const showForgot = ref(false)
+const challenge = ref(null)
+const challengeCode = ref('')
+const challengeLoading = ref(false)
 const { sending: sendingCode, cooldown: sendCooldown, send: sendEmailCode } = useEmailCode()
 
 const captchaTheme = computed(() => {
@@ -65,6 +68,16 @@ function localMessage(data) {
   return m[locale.value] || m.zh || m.en || ''
 }
 
+function completeLogin(data) {
+  setAuth(data.user || { uid: data.uid })
+  fetchMe() // 登录成功：刷新公共用户数据（操作变更后统一重新拉取）
+  // 权限 < 2（guest/user，尚未通过入服考试）：跳转"加入我们"（考试入口）
+  const permission = data.user?.permission ?? 0
+  const fallback = permission >= 2 ? `/user/${data.user.uid}` : '/joinus'
+  // 从哪里被要求登录，就回哪里；直接访问 /login 时仍回个人主页
+  router.push(permission >= 2 ? safeRedirect(route.query.redirect, fallback) : fallback)
+}
+
 async function submit() {
   loading.value = true
   try {
@@ -91,13 +104,13 @@ async function submit() {
     const data = await res.json().catch(() => ({}))
 
     if (res.ok) {
-      setAuth(data.user || { uid: data.uid })
-      fetchMe() // 登录成功：刷新公共用户数据（操作变更后统一重新拉取）
-      // 权限 < 2（guest/user，尚未通过入服考试）：跳转"加入我们"（考试入口）
-      const permission = data.user?.permission ?? 0
-      const fallback = permission >= 2 ? `/user/${data.user.uid}` : '/joinus'
-      // 从哪里被要求登录，就回哪里；直接访问 /login 时仍回个人主页
-      router.push(permission >= 2 ? safeRedirect(route.query.redirect, fallback) : fallback)
+      completeLogin(data)
+      return
+    }
+    if (data.code === 'login_ip_challenge') {
+      challenge.value = data
+      challengeCode.value = ''
+      showTip('info', localMessage(data) || t('auth.ip_challenge'))
       return
     }
 
@@ -108,6 +121,36 @@ async function submit() {
     console.warn(e)
   } finally {
     loading.value = false
+  }
+}
+
+async function submitChallenge() {
+  if (!challenge.value || !challengeCode.value.trim()) {
+    showTip('warning', t('auth.code_required'))
+    return
+  }
+  challengeLoading.value = true
+  try {
+    const res = await fetch('/api/user/login/verify_ip', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        challenge_id: challenge.value.challenge_id,
+        code: challengeCode.value.trim(),
+      }),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (res.ok) {
+      challenge.value = null
+      completeLogin(data)
+      return
+    }
+    showTip('error', localMessage(data))
+  } catch (e) {
+    showTip('error', t('auth.request_failed'))
+    console.warn(e)
+  } finally {
+    challengeLoading.value = false
   }
 }
 
@@ -206,6 +249,21 @@ async function sendCode() {
         {{ t('auth.login') }}
       </button>
     </form>
+
+    <div v-if="challenge" class="ip-challenge">
+      <p class="ip-challenge-title">{{ t('auth.ip_challenge') }}</p>
+      <p class="ip-challenge-text">{{ localMessage(challenge) }}</p>
+      <div class="code-row">
+        <label class="float-field">
+          <input v-model="challengeCode" type="text" placeholder=" " autocomplete="one-time-code" @keydown.enter.prevent="submitChallenge" />
+          <span class="float-label">{{ t('auth.code') }}</span>
+        </label>
+        <button type="button" class="send-code" :disabled="challengeLoading" @click="submitChallenge">
+          <span v-if="challengeLoading" class="spinner"></span>
+          {{ t('auth.verify_and_login') }}
+        </button>
+      </div>
+    </div>
 
     <div class="form-foot" :class="{ centered: mode !== 'account' }">
       <!-- 忘记密码：仅在账密登录模式显示（验证码登录无需密码） -->
@@ -322,6 +380,28 @@ async function sendCode() {
 .submit:disabled {
   opacity: 0.6;
   cursor: not-allowed;
+}
+
+.ip-challenge {
+  margin-top: 16px;
+  padding: 14px;
+  border: 1px solid rgba(235, 170, 40, 0.35);
+  border-radius: 14px;
+  background: var(--float-bg);
+}
+
+.ip-challenge-title {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--links-color);
+}
+
+.ip-challenge-text {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-color);
 }
 
 /* 底部并排：忘记密码（左）与 去注册（右） */

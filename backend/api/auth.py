@@ -1,4 +1,6 @@
 """用户认证路由：验证码 / 注册 / 登录 / 登出 / 当前用户 / 解锁 / 保存资料。"""
+import asyncio
+import hmac
 import re
 import secrets
 import time
@@ -14,6 +16,7 @@ from main import (
     CODE_LOCK_SECONDS,
     CODE_TTL,
     EMAIL_RE,
+    ERROR_MESSAGES,
     ERROR_STATUS,
     MC_NAME_RE,
     REGISTER_TICKETS,
@@ -32,6 +35,7 @@ from main import (
     _public_user,
     _record_failure,
     _send_email,
+    _token_secret,
     _verify_hcaptcha,
     _verify_password,
     bump_token_version,
@@ -42,16 +46,202 @@ from main import (
     login_account_limiter,
     login_ip_limiter,
     register_email_limiter,
+    security_db,
     set_auth_cookies,
     user_db,
     user_info_db,
 )
-from security import client_ip
+from geoip_service import geoip
+from ip_security import hash_identifier, mask_ip, resolve_ip, session_key, user_agent_hash
+from login_security import RiskDecision, assess_login
+from security import SlidingWindowLimiter, client_ip
 
 router = APIRouter()
 
 # 昵称长度上限（M-12）
 FULLNAME_MAX_LENGTH = 64
+
+# 异地登录二次验证
+CHALLENGE_TTL = 10 * 60
+CHALLENGE_MAX_ATTEMPTS = 5
+challenge_verify_limiter = SlidingWindowLimiter(10, 60)
+
+
+def _challenge_hash(code: str) -> str:
+    return hmac.new(_token_secret().encode(), f"login-challenge:{code}".encode(), "sha256").hexdigest()
+
+
+def _challenge_code() -> str:
+    return f"{secrets.randbelow(10 ** 6):06d}"
+
+
+def _login_geo(request) -> tuple:
+    info = resolve_ip(request) if request is not None else None
+    address = info.address if info is not None else "unknown"
+    geo = geoip.lookup(address)
+    return info, address, geo
+
+
+def _record_login_event(
+    *,
+    uid: int | None,
+    identifier: str,
+    address: str,
+    version: int | None,
+    geo: dict | None,
+    result: str,
+    reason: str = "",
+    risk: str = "",
+    request=None,
+) -> None:
+    try:
+        security_db.add_login_event(
+            uid=uid,
+            identifier_hash=hash_identifier(identifier.lower()) if identifier else "",
+            ip=address,
+            ip_version=version,
+            geo=geo,
+            result=result,
+            reason=reason,
+            risk=risk,
+            user_agent_hash=user_agent_hash(request) if request is not None else "",
+        )
+    except Exception as exc:  # noqa: BLE001 - 安全事件写入失败不应阻塞登录
+        print(f"[login-security] 记录登录事件失败：{type(exc).__name__}: {exc}", flush=True)
+
+
+def _safe_risk(uid: int, address: str, geo: dict | None) -> RiskDecision:
+    try:
+        return assess_login(uid, address, geo, security_db)
+    except Exception as exc:  # noqa: BLE001 - GeoIP/安全库故障时降级，不阻塞正常登录
+        print(f"[login-security] 风险判定失败：{type(exc).__name__}: {exc}", flush=True)
+        return RiskDecision("unknown", "security_unavailable")
+
+
+def _complete_login(
+    user: dict,
+    request,
+    *,
+    address: str,
+    version: int | None,
+    geo: dict | None,
+    identifier: str,
+    risk: RiskDecision,
+    reason: str,
+):
+    _clear_failures(int(user["uid"]))
+    response = JSONResponse(content={"user": _public_user(user)})
+    token = set_auth_cookies(response, user, request)
+    _record_login_event(
+        uid=int(user["uid"]),
+        identifier=identifier,
+        address=address,
+        version=version,
+        geo=geo,
+        result="success",
+        reason=reason,
+        risk=risk.level,
+        request=request,
+    )
+    try:
+        security_db.upsert_known_ip(int(user["uid"]), address, version, geo)
+        security_db.create_session(
+            session_key=session_key(token),
+            uid=int(user["uid"]),
+            ip=address,
+            ip_version=version,
+            geo=geo,
+            user_agent_hash=user_agent_hash(request),
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[login-security] 写入会话失败：{type(exc).__name__}: {exc}", flush=True)
+    if risk.notify:
+        try:
+            asyncio.create_task(_notify_login(user, address, geo))
+        except RuntimeError:
+            pass
+    return response
+
+
+async def _notify_login(user: dict, address: str, geo: dict | None) -> None:
+    email = str(user.get("email") or "")
+    if not email:
+        return
+    location = " / ".join(
+        part for part in (
+            (geo or {}).get("country_code"),
+            (geo or {}).get("region"),
+            (geo or {}).get("city"),
+        ) if part
+    ) or "未知地区"
+    body = (
+        f"你的望海账号于 {time.strftime('%Y-%m-%d %H:%M:%S')} 从 {mask_ip(address)}"
+        f"（{location}）登录。\n\n如果这不是你本人，请立即修改密码并退出所有设备。\n"
+    )
+    try:
+        await asyncio.to_thread(_send_email, email, "望海账号异地登录提醒", body, "zh")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[login-security] 提醒邮件失败：{type(exc).__name__}: {exc}", flush=True)
+
+
+async def _start_challenge(
+    user: dict,
+    request,
+    *,
+    address: str,
+    version: int | None,
+    geo: dict | None,
+    identifier: str,
+    risk: RiskDecision,
+):
+    email = str(user.get("email") or "")
+    if not email:
+        return _error_response("email_send_failed", 502)
+    challenge_id = secrets.token_urlsafe(32)
+    code = _challenge_code()
+    try:
+        security_db.create_challenge(
+            challenge_id=challenge_id,
+            uid=int(user["uid"]),
+            ip=address,
+            risk=risk.level,
+            reason=risk.reason,
+            code_hash=_challenge_hash(code),
+            ttl=CHALLENGE_TTL,
+        )
+        _record_login_event(
+            uid=int(user["uid"]),
+            identifier=identifier,
+            address=address,
+            version=version,
+            geo=geo,
+            result="challenged",
+            reason=risk.reason,
+            risk=risk.level,
+            request=request,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[login-security] 创建登录挑战失败：{type(exc).__name__}: {exc}", flush=True)
+        return _error_response("email_send_failed", 502)
+    body = (
+        f"你的望海账号尝试从 {mask_ip(address)}"
+        f"（{(geo or {}).get('country_code') or '未知地区'}）登录。\n\n"
+        f"验证码：{code}（{CHALLENGE_TTL // 60} 分钟内有效，请勿泄露）\n"
+    )
+    ok = await asyncio.to_thread(
+        _send_email, email, "望海账号异地登录验证", body, "zh"
+    )
+    if not ok:
+        return _error_response("email_send_failed", 502)
+    return JSONResponse(
+        status_code=ERROR_STATUS["login_ip_challenge"],
+        content={
+            "code": "login_ip_challenge",
+            "message": ERROR_MESSAGES["login_ip_challenge"],
+            "challenge_id": challenge_id,
+            "expires_in": CHALLENGE_TTL,
+        },
+    )
 
 
 @router.post("/api/user/send_code")
@@ -213,7 +403,25 @@ async def register(payload: dict = Body(...), request: Request = None):
     created = user_db.get_user(uid=uid) or {"uid": uid, "username": username}
     body = {"uid": uid, "user": _public_user(created)}
     json_response = JSONResponse(content=body)
-    set_auth_cookies(json_response, created, request)
+    token = set_auth_cookies(json_response, created, request)
+    info, address, geo = _login_geo(request)
+    version = info.version if info is not None else None
+    try:
+        security_db.create_session(
+            session_key=session_key(token),
+            uid=int(uid),
+            ip=address,
+            ip_version=version,
+            geo=geo,
+            user_agent_hash=user_agent_hash(request),
+        )
+        security_db.upsert_known_ip(int(uid), address, version, geo)
+        _record_login_event(
+            uid=int(uid), identifier=email, address=address, version=version,
+            geo=geo, result="success", reason="register_success", risk="low", request=request,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[login-security] 注册会话记录失败：{type(exc).__name__}: {exc}", flush=True)
     return json_response
 
 
@@ -223,13 +431,15 @@ async def login(payload: dict = Body(...), request: Request = None):
 
     - 账密模式不要求人机验证（发码时才需要）；连续失败按账号/IP 限流；
     - 登录成功下发 HttpOnly 会话 Cookie；旧格式密码哈希会透明升级为 scrypt；
-    - 用户不存在与密码错误统一返回 401 invalid_credentials（防账号枚举）。
+    - 用户不存在与密码错误统一返回 401 invalid_credentials（防账号枚举）；
+    - 高风险异地登录在密码验证通过后才创建邮箱验证码挑战，避免账号枚举/邮件轰炸。
     """
     identifier = (payload.get("identifier") or "").strip()
     password = payload.get("password")
     code = payload.get("code")
 
-    ip = client_ip(request) if request is not None else "unknown"
+    info, ip, geo = _login_geo(request)
+    version = info.version if info is not None else None
     if not login_ip_limiter.allow(f"login-ip:{ip}"):
         return _error_response("login_rate_limited", 429)
     if identifier and not login_account_limiter.allow(f"login-acct:{identifier.lower()}"):
@@ -241,20 +451,42 @@ async def login(payload: dict = Body(...), request: Request = None):
             return _error_response("email_invalid", 400)
         user = user_db.get_user(email=identifier)
         if user is None:
+            _record_login_event(
+                uid=None, identifier=identifier, address=ip, version=version, geo=geo,
+                result="failed", reason="invalid_credentials", request=request,
+            )
             return _error_response("invalid_credentials", 401)
         err = check_user_active(user)
         if err:
+            _record_login_event(
+                uid=int(user["uid"]), identifier=identifier, address=ip, version=version,
+                geo=geo, result="failed", reason=err, request=request,
+            )
             return _error_response(err, ERROR_STATUS.get(err, 403))
         rec = VERIFY_CODES.get(identifier)
         if not rec or rec["exp"] < time.time() or rec["code"] != code:
+            _record_login_event(
+                uid=int(user["uid"]), identifier=identifier, address=ip, version=version,
+                geo=geo, result="failed", reason="code_invalid", request=request,
+            )
             if _record_failure(user["uid"], "code"):
                 return _error_response("login_rate_limited", 429)
             return _error_response("code_invalid", 400)
         VERIFY_CODES.pop(identifier, None)
+        risk = _safe_risk(int(user["uid"]), ip, geo)
+        return _complete_login(
+            user, request, address=ip, version=version, geo=geo,
+            identifier=identifier, risk=risk, reason=risk.reason,
+        )
     elif password is not None:
         # 账密模式：email / UID / username
         user = _find_by_identifier(identifier)
         if user is None or not _verify_password(user["password"], password):
+            _record_login_event(
+                uid=None if user is None else int(user["uid"]), identifier=identifier,
+                address=ip, version=version, geo=geo, result="failed",
+                reason="invalid_credentials", request=request,
+            )
             if user is not None and _record_failure(user["uid"], "password"):
                 return _error_response("login_rate_limited", 429)
             return _error_response("invalid_credentials", 401)
@@ -265,12 +497,58 @@ async def login(payload: dict = Body(...), request: Request = None):
     else:
         return _error_response("invalid_credentials", 401)
 
-    _clear_failures(user["uid"])
-    body = {"user": _public_user(user)}
-    json_response = JSONResponse(content=body)
-    set_auth_cookies(json_response, user, request)
-    return json_response
+    err = check_user_active(user)
+    if err:
+        return _error_response(err, ERROR_STATUS.get(err, 403))
+    risk = _safe_risk(int(user["uid"]), ip, geo)
+    if password is not None and risk.challenge:
+        return await _start_challenge(
+            user, request, address=ip, version=version, geo=geo,
+            identifier=identifier, risk=risk,
+        )
+    return _complete_login(
+        user, request, address=ip, version=version, geo=geo,
+        identifier=identifier, risk=risk, reason=risk.reason,
+    )
 
+
+@router.post("/api/user/login/verify_ip")
+async def verify_ip_login(payload: dict = Body(...), request: Request = None):
+    """高风险异地登录的邮箱验证码二次验证。"""
+    challenge_id = str(payload.get("challenge_id") or "").strip()
+    code = str(payload.get("code") or "").strip()
+    if not challenge_id or not code:
+        return _error_response("login_ip_challenge_invalid", 400)
+    info, ip, geo = _login_geo(request)
+    version = info.version if info is not None else None
+    if not challenge_verify_limiter.allow(f"challenge-ip:{ip}"):
+        return _error_response("login_rate_limited", 429)
+    challenge = security_db.get_challenge(challenge_id)
+    if challenge is None:
+        return _error_response("login_ip_challenge_invalid", 400)
+    if int(challenge.get("consumed_at") or 0):
+        return _error_response("login_ip_challenge_invalid", 400)
+    if int(challenge.get("expires_at") or 0) < int(time.time()):
+        return _error_response("login_ip_challenge_expired", 400)
+    attempts = security_db.increment_challenge_attempt(challenge_id)
+    if attempts > CHALLENGE_MAX_ATTEMPTS:
+        return _error_response("login_rate_limited", 429)
+    if not hmac.compare_digest(str(challenge.get("code_hash") or ""), _challenge_hash(code)):
+        return _error_response("login_ip_challenge_invalid", 400)
+    if not security_db.consume_challenge(challenge_id):
+        return _error_response("login_ip_challenge_invalid", 400)
+    user = user_db.get_user(uid=int(challenge["uid"]))
+    if user is None:
+        return _error_response("invalid_credentials", 401)
+    err = check_user_active(user)
+    if err:
+        return _error_response(err, ERROR_STATUS.get(err, 403))
+    risk = RiskDecision(str(challenge.get("risk") or "high"), "challenge_verified", notify=True)
+    return _complete_login(
+        user, request, address=ip, version=version, geo=geo,
+        identifier=str(user.get("email") or ""), risk=risk,
+        reason="challenge_verified",
+    )
 
 @router.post("/api/user/logout")
 def logout(response: Response, user: dict | None = Depends(get_current_user)):

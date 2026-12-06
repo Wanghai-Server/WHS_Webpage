@@ -9,6 +9,7 @@ import hmac
 import re
 import threading
 import time
+from collections import OrderedDict
 from collections import deque
 
 # ---------------------------------------------------------------------------
@@ -132,39 +133,39 @@ class SlidingWindowLimiter:
     """线程安全的滑动窗口限流器：``allow(key)`` 返回是否放行。
 
     每个 key 维护一个时间戳队列；超出 ``limit`` 次/``window`` 秒即拒绝。
-    键数量有上限，满时淘汰最久未使用的键（避免被任意 key 撑爆内存）。
+    键数量有上限；满时**不淘汰已有活跃键**，新 key 共享溢出桶，
+    避免攻击者用大量随机 key 把目标账号的计数挤掉（M-2）。
     """
 
     def __init__(self, limit: int, window: float, max_keys: int = 10000):
         self._limit = int(limit)
         self._window = float(window)
         self._max_keys = int(max_keys)
-        self._hits: dict[str, deque] = {}
+        self._hits: OrderedDict[str, deque] = OrderedDict()
+        # 容量满时，新 key 不再挤掉已有 key，而是共享一个溢出桶；
+        # 防止攻击者灌大量随机 identifier 把目标账号的失败计数挤掉。
+        self._overflow: deque = deque()
         self._lock = threading.RLock()
-
-    def _prune(self, key: str, now: float) -> deque:
-        bucket = self._hits.get(key)
-        if bucket is None:
-            bucket = deque()
-            self._hits[key] = bucket
-        cutoff = now - self._window
-        while bucket and bucket[0] <= cutoff:
-            bucket.popleft()
-        return bucket
 
     def allow(self, key: str, limit: int | None = None, window: float | None = None) -> bool:
         lim = self._limit if limit is None else int(limit)
         win = self._window if window is None else float(window)
         now = time.time()
         with self._lock:
-            if len(self._hits) > self._max_keys:
-                # 粗略淘汰：丢掉最早的 1/8 个键，避免无界增长
-                for old_key in list(self._hits)[: max(1, self._max_keys // 8)]:
-                    self._hits.pop(old_key, None)
             bucket = self._hits.get(key)
-            if bucket is None:
-                bucket = deque()
-                self._hits[key] = bucket
+            if bucket is not None:
+                # 活跃 key 移到末尾，便于识别；但容量满时不淘汰它
+                self._hits.move_to_end(key)
+            else:
+                if len(self._hits) >= self._max_keys:
+                    self._purge_stale(now, win)
+                if len(self._hits) >= self._max_keys:
+                    # 不挤掉已有 key（可能是攻击目标账号的计数），
+                    # 新 key 共享溢出桶，避免 M-2 的定向清零。
+                    bucket = self._overflow
+                else:
+                    bucket = deque()
+                    self._hits[key] = bucket
             cutoff = now - win
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
@@ -173,11 +174,20 @@ class SlidingWindowLimiter:
             bucket.append(now)
             return True
 
+    def _purge_stale(self, now: float, window: float) -> None:
+        """只在容量满时清理已经过期/空的 key；不淘汰活跃 key。"""
+        cutoff = now - window
+        for old_key, old_bucket in list(self._hits.items()):
+            while old_bucket and old_bucket[0] <= cutoff:
+                old_bucket.popleft()
+            if not old_bucket:
+                self._hits.pop(old_key, None)
+
     def retry_after(self, key: str, window: float | None = None) -> float:
         """距离下一次放行还需多少秒（用于 Retry-After 与提示）。"""
         win = self._window if window is None else float(window)
         with self._lock:
-            bucket = self._hits.get(key)
+            bucket = self._hits.get(key) or self._overflow
             if not bucket:
                 return 0.0
             return max(0.0, bucket[0] + win - time.time())
@@ -194,6 +204,7 @@ CSRF_HEADER = "X-CSRF-Token"
 # 无需 CSRF 校验的接口：登录 / 注册 / 找回密码 / 发码（这些请求没有会话可被利用）
 CSRF_EXEMPT_PATHS = {
     "/api/user/login",
+    "/api/user/login/verify_ip",
     "/api/user/register",
     "/api/user/register/email",
     "/api/user/send_code",
@@ -220,12 +231,10 @@ def new_csrf_token() -> str:
 
 
 def client_ip(request) -> str:
-    """客户端 IP：只信任反代的 X-Real-IP（部署在本机 nginx 后），否则用直连地址。"""
-    real = request.headers.get("x-real-ip")
-    if real:
-        return real.strip()
-    client = getattr(request, "client", None)
-    return getattr(client, "host", "") or "unknown"
+    """客户端 IP：只信任配置中的可信代理写入的 X-Real-IP，否则用直连地址。"""
+    from ip_security import resolve_ip
+
+    return resolve_ip(request).address
 
 
 # ---------------------------------------------------------------------------

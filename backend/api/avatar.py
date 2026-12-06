@@ -7,7 +7,8 @@ from fastapi.responses import FileResponse
 
 from data.main.database.user_database import UserNotFoundError
 
-from upload_store import enforce_quota, register_upload
+from upload_store import save_upload_atomic
+from image_utils import UnsupportedImageError, normalize_image
 
 from main import (
     AVATAR_DIR,
@@ -38,18 +39,22 @@ async def upload_avatar(uid: int, file: UploadFile = File(...), user: dict | Non
     existing = user_db.get_user(uid=uid)
     if existing is None:
         raise UserNotFoundError(f"uid={uid} 的用户不存在")
-    # 配额按目标用户计算（permission=4 不受限）
-    enforce_quota(existing, len(data))
+    # 真实格式校验 + 重编码：Content-Type 由客户端决定不可信，这里按字节识别
+    # 真实格式并重新编码，顺带丢弃追加在文件尾部的脚本（图片马）与超大像素图。
+    try:
+        data = normalize_image(data, max_edge=512, quality=85)
+    except UnsupportedImageError:
+        return _error_response("avatar_unsupported_type", 400)
+    ext = ".jpg"
     filename = f"{uuid.uuid4().hex}{ext}"
-    AVATAR_DIR.mkdir(parents=True, exist_ok=True)
-    (AVATAR_DIR / filename).write_bytes(data)
-    register_upload(
+    # 配额、落盘、台账登记在同一临界区完成（M-3）
+    save_upload_atomic(
         existing,
         "avatar",
+        AVATAR_DIR,
         filename,
-        len(data),
+        data,
         original_name=getattr(file, "filename", "") or "",
-        data=data,
     )
     old = existing.get("avatar")
     if old:

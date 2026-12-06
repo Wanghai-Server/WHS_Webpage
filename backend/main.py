@@ -50,6 +50,7 @@ from data.main.database.wiki_database import (
     WikiDatabaseError,
 )
 from data.main.database.upload_database import UploadDatabase
+from data.main.database.security_database import SecurityDatabase
 
 from security import (
     BoundedTTLDict,
@@ -82,6 +83,12 @@ exam_db = ExamDatabase()
 wiki_db = WikiDatabase()
 feedback_db = FeedbackDatabase()
 upload_db = UploadDatabase()
+security_db = SecurityDatabase()
+
+# 认证请求的会话 last_ip 节流记录；避免每个请求写 SQLite。
+from ip_security import AccessRecorder  # noqa: E402
+
+access_recorder = AccessRecorder()
 
 # MCDR 插件通信的 WS 命令服务：仅监听环回地址，端口与鉴权 token 来自 config.json。
 from ws_server import WsCommandServer  # noqa: E402
@@ -307,8 +314,8 @@ def _cookie_secure(request: Request | None) -> bool:
     return parse_bool(configured, True)
 
 
-def set_auth_cookies(response, user: dict, request: Request | None = None) -> None:
-    """写入会话 Cookie（HttpOnly 令牌 + 可读 CSRF 令牌）。"""
+def set_auth_cookies(response, user: dict, request: Request | None = None) -> str:
+    """写入会话 Cookie（HttpOnly 令牌 + 可读 CSRF 令牌），返回新令牌。"""
     token = create_token(int(user["uid"]), _token_version(user))
     csrf = secrets.token_urlsafe(24)
     secure = _cookie_secure(request)
@@ -320,6 +327,7 @@ def set_auth_cookies(response, user: dict, request: Request | None = None) -> No
         CSRF_COOKIE, csrf, max_age=AUTH_COOKIE_MAX_AGE, path="/",
         httponly=False, samesite="lax", secure=secure,
     )
+    return token
 
 
 def clear_auth_cookies(response) -> None:
@@ -486,6 +494,10 @@ def get_current_user(request: Request, authorization: str = Header(None)):
         err = check_user_active(user)
         if err:
             raise UserNotActiveError(err)
+        try:
+            access_recorder.record(security_db, int(user["uid"]), token, request)
+        except Exception as exc:  # noqa: BLE001 - 访问记录失败不影响认证
+            print(f"[ip-security] 记录会话访问失败：{type(exc).__name__}: {exc}", flush=True)
         return user
     return None
 
@@ -604,6 +616,14 @@ ERROR_MESSAGES = {
     "wiki_import_too_large": {
         "zh": "文件不能超过 30MiB",
         "en": "File must not exceed 30MiB",
+    },
+    "wiki_import_uncompressed_too_large": {
+        "zh": "文档解压后过大，请拆分后再导入",
+        "en": "The uncompressed document is too large; please split it",
+    },
+    "wiki_import_timeout": {
+        "zh": "文档解析超时，请稍后重试",
+        "en": "Document parsing timed out; please try again",
     },
     "wiki_import_too_many_cells": {
         "zh": "表格内容过多，请拆分后再导入",
@@ -1069,6 +1089,18 @@ ERROR_MESSAGES = {
         "zh": "尝试次数过多，请稍后再试",
         "en": "Too many attempts; please try again later",
     },
+    "login_ip_challenge": {
+        "zh": "检测到新地点登录，请输入邮箱验证码完成验证",
+        "en": "A login from a new location was detected; enter the email code to continue",
+    },
+    "login_ip_challenge_invalid": {
+        "zh": "验证码错误或已失效",
+        "en": "Invalid or expired verification code",
+    },
+    "login_ip_challenge_expired": {
+        "zh": "登录验证已过期，请重新登录",
+        "en": "The login verification has expired; please log in again",
+    },
     "register_rate_limited": {
         "zh": "请求过于频繁，请稍后再试",
         "en": "Too many requests; please try again later",
@@ -1221,6 +1253,8 @@ ERROR_STATUS: dict[str, int] = {
     "markdown_upload_not_found": 404,
     "wiki_import_unsupported": 400,
     "wiki_import_too_large": 413,
+    "wiki_import_uncompressed_too_large": 413,
+    "wiki_import_timeout": 504,
     "wiki_import_too_many_cells": 413,
     "wiki_import_failed": 400,
     "wiki_import_unavailable": 503,
@@ -1270,6 +1304,9 @@ ERROR_STATUS: dict[str, int] = {
     "payload_too_large": 413,
     "csrf_invalid": 403,
     "login_rate_limited": 429,
+    "login_ip_challenge": 428,
+    "login_ip_challenge_invalid": 400,
+    "login_ip_challenge_expired": 400,
     "register_rate_limited": 429,
     "exam_verify_pending": 403,
     "exam_verify_rejected": 403,
@@ -1327,8 +1364,22 @@ async def lifespan(app: FastAPI):
         wiki_db,
         feedback_db,
         upload_db,
+        security_db,
     ):
         database.connect()
+    try:
+        from ip_security import security_config
+
+        retention = security_config().get("retention", {})
+        removed = security_db.cleanup(
+            login_days=int(retention.get("login_events_days") or 180),
+            session_days=int(retention.get("session_days") or 30),
+            ip_days=int(retention.get("ip_history_days") or 180),
+        )
+        if removed:
+            print(f"[ip-security] 清理过期安全记录 {removed} 条", flush=True)
+    except Exception as exc:  # noqa: BLE001 - 清理失败不影响启动
+        print(f"[ip-security] 清理安全记录失败：{type(exc).__name__}: {exc}", flush=True)
     for directory in (
         AVATAR_DIR,
         EXAM_UPLOAD_DIR,
@@ -1386,8 +1437,15 @@ async def lifespan(app: FastAPI):
         wiki_db,
         feedback_db,
         upload_db,
+        security_db,
     ):
         database.close()
+    try:
+        from geoip_service import geoip
+
+        geoip.close()
+    except Exception:
+        pass
 
 
 # 生产环境默认关闭 API 文档（/docs、/redoc、/openapi.json）；需要时设 WHS_ENABLE_DOCS=1
@@ -1818,6 +1876,7 @@ def _notify_exam_passed(uid: int, admin_uid: int) -> None:
 # 同一文件内（如 user.py 的 by_player_name 先于 /api/user/{uid}）同理。
 # ---------------------------------------------------------------------------
 from api.auth import router as auth_router
+from api.security import router as security_router
 from api.ai import router as ai_router
 from api.avatar import router as avatar_router
 from api.exam import router as exam_router
@@ -1835,6 +1894,7 @@ from api.wiki import router as wiki_router
 
 app.include_router(site_router)
 app.include_router(auth_router)
+app.include_router(security_router)
 app.include_router(user_router)
 app.include_router(avatar_router)
 app.include_router(message_router)

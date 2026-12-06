@@ -11,6 +11,8 @@
 """
 import datetime
 import hashlib
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -86,6 +88,56 @@ def enforce_quota(user: dict, size: int) -> None:
         raise UploadError("upload_quota_exceeded")
     if db.bytes_since(uid, month_start_iso()) + size > MONTHLY_QUOTA_BYTES:
         raise UploadError("upload_monthly_quota_exceeded")
+
+
+# 单进程 uvicorn 下用进程锁串行化「查配额 + 写盘 + 登记台账」。
+# 注意：这只能解决单进程竞态；若未来多 worker，需改成台账预扣/事务。
+_QUOTA_LOCK = threading.RLock()
+
+
+@contextmanager
+def upload_quota_guard(user: dict, size: int):
+    """在上传临界区内校验配额；调用方必须在 with 块内完成落盘与登记。"""
+    with _QUOTA_LOCK:
+        enforce_quota(user, size)
+        yield
+
+
+def save_upload_atomic(
+    user: dict,
+    kind: str,
+    directory: Path,
+    filename: str,
+    data: bytes,
+    original_name: str = "",
+) -> Path:
+    """配额校验 + 落盘 + 台账登记在同一临界区完成（M-3）。
+
+    单进程下防止并发请求同时通过配额检查；多 worker 部署仍需数据库预扣，
+    但当前项目使用单进程 uvicorn。
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / filename
+    with _QUOTA_LOCK:
+        enforce_quota(user, len(data))
+        try:
+            path.write_bytes(data)
+            register_upload(
+                user,
+                kind,
+                filename,
+                len(data),
+                original_name=original_name,
+                data=data,
+            )
+        except Exception:
+            if path.is_file():
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            raise
+    return path
 
 
 def register_upload(

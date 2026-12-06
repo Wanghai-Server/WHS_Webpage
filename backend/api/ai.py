@@ -11,6 +11,7 @@
 import asyncio
 import json
 import re
+import threading
 import time
 import uuid
 
@@ -32,6 +33,29 @@ MAX_CONTENT_BYTES = 32 * 1024
 AI_RATE_LIMIT = 3
 AI_RATE_WINDOW_SECONDS = 60
 AI_CHAT_LIMITER = SlidingWindowLimiter(AI_RATE_LIMIT, AI_RATE_WINDOW_SECONDS)
+
+# 同一 uid 同时只允许 1 条 SSE 活跃流：限“次数”之外再限并发占用（L-4）
+MAX_ACTIVE_STREAMS_PER_UID = 1
+_ACTIVE_STREAMS: dict[int, int] = {}
+_ACTIVE_STREAMS_LOCK = threading.Lock()
+
+
+def _acquire_ai_stream(uid: int) -> bool:
+    with _ACTIVE_STREAMS_LOCK:
+        current = int(_ACTIVE_STREAMS.get(int(uid)) or 0)
+        if current >= MAX_ACTIVE_STREAMS_PER_UID:
+            return False
+        _ACTIVE_STREAMS[int(uid)] = current + 1
+        return True
+
+
+def _release_ai_stream(uid: int) -> None:
+    with _ACTIVE_STREAMS_LOCK:
+        current = int(_ACTIVE_STREAMS.get(int(uid)) or 0)
+        if current <= 1:
+            _ACTIVE_STREAMS.pop(int(uid), None)
+        else:
+            _ACTIVE_STREAMS[int(uid)] = current - 1
 
 # 站点侧单轮总上限：最长 10 分钟、累计文本 4 MiB（P-5）
 MAX_STREAM_SECONDS = 10 * 60
@@ -301,6 +325,10 @@ async def ai_chat(payload: dict = Body(...), user: dict | None = Depends(get_cur
     if not listing.get("sessions"):
         return _error_response("ai_no_session", 403)
 
+    # 同一用户只允许一条活跃流，避免多标签页长期占住并发槽位
+    if not _acquire_ai_stream(int(user["uid"])):
+        return _error_response("ai_busy", 429)
+
     permission = min(4, max(0, int(user.get("permission") or 0)))
     generator = _stream_chat(
         uid=user["uid"],
@@ -447,6 +475,7 @@ async def _stream_chat(*, uid: int, account: str, content: str, chat_id: str, pe
         yield _sse_error("ai_internal", False)
         yield _sse("done", {"ok": False, "stopped": False, "rounds": 0, "usage": None})
     finally:
+        _release_ai_stream(uid)
         ai_peer.close_stream(client_request_id)
         if stream_id and not ended:
             # 浏览器断开或提前结束时，尽量通知 hub 停止本轮

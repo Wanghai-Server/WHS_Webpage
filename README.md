@@ -38,7 +38,7 @@
 浏览器（Vue 3 SPA）
    │  静态资源：Vite dev/preview 或生产环境 nginx/Caddy 托管 whs/dist
    │  HTTP /api/* ──(dev/preview 代理 或 反向代理)──▶ FastAPI（uvicorn 127.0.0.1:7777）
-   │                                                  ├─ 6 个数据库单例 → data/database/*.db（sqlite3，无 ORM）
+   │                                                  ├─ 7 个数据库单例 → data/database/*.db（sqlite3，无 ORM）
    │                                                  ├─ 上传目录 data/{avatar,exam_image,exam_upload,wiki_upload,markdown_upload}
    │                                                  ├─ WsCommandServer（127.0.0.1:<ws_port>，默认 8765）
    │                                                  │    ⇅ JSON：{request_id, command|success, data}
@@ -198,11 +198,12 @@
 | 国际化 | vue-i18n 9 |
 | 图标 / 动画 / 3D | lucide-vue-next / animejs / skinview3d |
 | Markdown | markdown-it + 自研统一渲染管线（§ 颜色、标题 id、目录、媒体、代码块语言栏）；highlight.js（代码高亮）、KaTeX（LaTeX）、mermaid（图表），三者均按需懒加载 |
-| DOCX 渲染 | mammoth（考试说明文档） |
+| DOCX 渲染 | mammoth（考试说明文档）+ DOMPurify 3（HTML 白名单消毒） |
 | 人机验证 | hCaptcha（`@hcaptcha/vue3-hcaptcha`） |
 | 后端框架 | FastAPI + uvicorn |
 | 表单 / 上传 | python-multipart |
 | 数据库 | SQLite（标准库 `sqlite3`，手写 SQL，无 ORM） |
+| 图片校验 / GeoIP | Pillow 13（真实格式识别与重编码）+ geoip2（离线 DB-IP Lite City） |
 | 实时能力 | `websockets`（后端 WS 服务 + MCDR 插件客户端） |
 | 试卷配置 | PyYAML（`data/exam.yml`） |
 | 邮件 | 标准库 `smtplib`（外部 SMTP） |
@@ -241,7 +242,7 @@ WHS_Webpage/
 │   ├── ws_server.py                 # 与 MCDR 插件通信的 WS 命令服务（127.0.0.1:<ws_port>）
 │   ├── ai_peer.py                   # GamesAI hub 客户端（lifespan 常驻连接 / 请求 / 流事件 / 取消）
 │   ├── requirements.txt
-│   ├── api/                         # 路由层（按业务拆分，共 123 条路由）
+│   ├── api/                         # 路由层（按业务拆分，共 128 条路由）
 │   │   ├── __init__.py
 │   │   ├── site.py                  # 服务状态 / 站点公开配置
 │   │   ├── auth.py                  # 验证码 / 注册 / 登录 / 账号信息 / 解锁
@@ -382,6 +383,10 @@ WHS_Webpage/
 | `ws_port` | 后端与 MCDR 插件通信的 WS 端口（默认 8765，仅监听环回） |
 | `ws_token` | MCDR 插件连接 WS 时使用的共享 token；**留空则后端不启动 WS 服务**，需与 `mcdr2web.json` 的 `ws_token` 完全一致（生成：`python -c "import secrets; print(secrets.token_hex(24))"`） |
 | `auth.cookie_secure` | 会话 Cookie 的 `Secure` 属性：`"auto"`（默认，按请求 scheme / `X-Forwarded-Proto` 判断）、`true` 或 `false` |
+| `security.trusted_proxies` | 可信反向代理 CIDR 列表；只有来自这些地址的 `X-Real-IP` 才会被采信（默认仅 loopback） |
+| `security.geoip.database` | 离线 mmdb 路径（默认 `data/geoip/dbip-city-lite.mmdb`；缺失时 GeoIP 降级为 unknown，不阻塞登录） |
+| `security.login_ip.mode` | `risk`（默认，异地风险触发邮箱验证）/ `passive`（只记录）/ `off` |
+| `security.retention.*` | 登录事件 / 会话 / IP 历史保留天数（默认 180 / 30 / 180） |
 | `gamesai.enabled` | 是否启用站内 AI 助手（默认 `false`） |
 | `gamesai.url` | GamesAI hub 的 WS / WSS 地址（默认 `ws://127.0.0.1:8080`，只允许后端连接） |
 | `gamesai.app` / `gamesai.server` | peer 身份与节点名，默认均为 `whs_webpage` |
@@ -452,12 +457,12 @@ GamesAI hub 侧需要同时放行这个 peer：
 
 ### 5.3 一键启动（推荐）
 
-根目录的 `manage.py` 会同时拉起前端与后端两个子进程，把两路日志实时输出到终端，并统一关停：
+根目录的 `manage.py` 在 dev 模式下拉起前端与后端两个子进程，把两路日志实时输出到终端，并统一关停；生产模式只启动后端并构建 `whs/dist`，静态文件由 nginx 托管：
 
 ```bash
 python manage.py            # 交互选择前端环境（1=开发，2=生产，回车默认开发）
 python manage.py --dev      # 开发：npm run dev（后端 uvicorn --reload，带热重载）
-python manage.py --prod     # 生产：先 npm run build，成功后 npm run preview（后端不带 --reload）
+python manage.py --prod     # 生产：先 npm run build，随后只启动后端（dist 由 nginx 托管）
 ```
 
 启动后：
@@ -524,7 +529,7 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 
 ---
 
-## 6. HTTP API（共 123 条）
+## 6. HTTP API（共 128 条）
 
 ### 6.1 约定
 
@@ -536,6 +541,7 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
   - 表中「鉴权」列含义：**公开**：无需登录；**可选**：已登录则识别身份；**登录**：必须有效会话；**本人/更高权限**：仅本人或权限严格高于目标的管理员；**≥3**：admin/owner；**页权限**：需 permission ≥ 该页 `min_permission`（2/3/4）。
 - 权限等级：`0=guest / 1=user / 2=player / 3=admin / 4=owner`；管理员只能操作权限**严格低于**自己的用户（C-2/M-14）。
 - 登录失败按 IP + 账号限流（5 次/15 分钟窗口），用户不存在与密码错误统一返回 `401 invalid_credentials`（防账号枚举）；不再因连续失败写库锁定账号。
+- 登录安全：密码验证通过后按历史成功 IP 与离线 GeoIP 做风险判定；新国家 / 不可能旅行触发邮箱验证码挑战（428 `login_ip_challenge`），同国新城市放行并提醒，已知 IP / 同网段不打扰。登录事件、已知 IP、会话与 challenge 写入 `security_data.db`；`X-Real-IP` 只在来源属于 `security.trusted_proxies` 时采信。详细设计见 [docs/security-ip-report.md](docs/security-ip-report.md)。
 - 错误响应统一为结构化 + 双语：
 
   ```json
@@ -785,6 +791,20 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 - 响应头带 `Cache-Control: private, no-store` 与 `Vary: Authorization`。
 - 站点按用户网站等级发送权限、不在站点侧封顶；工具实际上限由 hub 的 `peer_access.whs_webpage.permission` 决定（部署示例为 2）。
 
+### 6.17 登录安全（5 条）
+
+| 方法 | 路径 | 鉴权 | 说明 |
+|------|------|------|------|
+| GET | `/api/user/security/logins` | 登录 | 当前用户最近 20 条登录记录（脱敏 IP、粗略地区、结果、风险等级） |
+| GET | `/api/user/security/sessions` | 登录 | 当前用户最近会话（脱敏 IP、最后活跃时间） |
+| POST | `/api/user/security/logout_all` | 登录 | 递增 `token_version`，使所有设备旧令牌立即失效 |
+| GET | `/api/admin/security/logins?uid=` | ≥3 且可管理目标 | 管理员安全审计；返回脱敏记录，不返回原始 IP |
+| POST | `/api/user/login/verify_ip` | 公开（密码已通过） | 高风险异地登录的邮箱验证码二次验证；`{challenge_id, code}` |
+
+- 登录事件、已知 IP、会话与 challenge 持久化在 `security_data.db`；原始 IP 只用于安全审计，用户/管理员接口返回脱敏值。
+- 高风险新国家登录默认要求邮箱验证码；同国新城市只记录并提醒；GeoIP 缺失时降级为 unknown，不据此拦截。
+- 访问 IP 只在登录、会话 last_ip（节流）与安全敏感操作中记录，不写入每个静态资源/API 请求。
+
 ---
 
 ## 7. WebSocket 协议（后端 ↔ MCDR）
@@ -868,12 +888,14 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 | `data/database/wiki.db` | `pages` + `revisions` + `redirects` + `wiki_fts`（FTS5 虚表） |
 | `data/database/feedback.db` | `feedback` + `feedback_comments` |
 | `data/database/upload_data.db` | `uploads`（上传台账：头像 / 考试附件 / 维基 / Markdown） |
+| `data/database/security_data.db` | `login_events` + `user_ip_history` + `user_sessions` + `login_challenges`（登录安全审计；原始 IP 不返回前端） |
 
 - 路径统一锚定到 `data/database/`（与启动时的工作目录无关）。
 - 每个库一个进程级连接；`check_same_thread=False` + 连接级 `RLock` 串行化访问，`cached_statements=0`。
 - 启动时自动建表 / 补列迁移（`PRAGMA table_info` + `ALTER TABLE ADD COLUMN`）；wiki 有旧库结构迁移逻辑。
 - **没有外键、没有跨语句事务**：多步业务由多次提交组成，级联（如删页删修订）由应用层手写 SQL 完成。
 - `users` 与 `user_info` 是**两条独立连接打开同一个文件**；并发写入依赖 SQLite 文件锁（未设置 `busy_timeout`）。
+- 离线 GeoIP 使用 [DB-IP Lite](https://db-ip.com/)（CC BY 4.0），说明与更新方式见 [docs/geoip-attribution.md](docs/geoip-attribution.md)；mmdb 文件不入版本库。
 
 ### 9.2 表结构
 
@@ -1026,7 +1048,7 @@ CREATE VIRTUAL TABLE wiki_fts USING fts5(
 | 维基媒体 | `data/wiki_upload/` | 图片 5MB / 视频 50MB / 音频 20MB | png/jpg/jpeg/webp/gif、mp4/webm/mov、mp3/wav/ogg/m4a/aac/flac |
 | Markdown 编辑器媒体 | `data/markdown_upload/` | 图片 5MB / 视频 50MB / 音频 20MB | 与维基媒体相同（共用 `backend/api/media_upload.py` 的白名单与大小限制；上传需 **permission ≥ 1**） |
 
-- 文件名使用随机 uuid，服务端保存时按声明的 Content-Type / 扩展名白名单校验，**不检查文件真实内容**；读取响应统一带 `X-Content-Type-Options: nosniff` 与内联 `Content-Disposition`。
+- 头像 / 考试附件 / 试卷附图按真实字节识别格式并重编码（Pillow 13，失败返回 400）；Wiki / Markdown 媒体仍按扩展名白名单校验。文件名为随机 uuid，读取响应统一带 `X-Content-Type-Options: nosniff` 与内联 `Content-Disposition`。
 - **上传配额**（M-9）：每个用户总计 **10GiB**、每个自然月 **1GiB**，`permission=4`（owner）不受限；超限分别返回 `upload_quota_exceeded`(413) / `upload_monthly_quota_exceeded`(429)。
 - **上传台账**：所有上传（头像 / 考试附件与附图 / 维基 / Markdown）都会登记到 `data/database/upload_data.db` 的 `uploads` 表；用户可在「设置 → 我的上传」查看并删除自己上传过的文件（删除后释放配额；删除头像会同时清空头像字段）。功能上线前的历史文件会按可确定的归属（头像、考试附件的文件名）在启动时自动补登记，维基 / Markdown 的历史文件因没有归属信息无法补登记。
 - 维基文档导入（`.docx` / `.xlsx`）不会写进上表目录，只有 Word 里内嵌的图片会落到 `data/wiki_upload/`，正文里替换成 `/api/wiki/upload/<uuid>.<ext>`（这些图片同样登记到台账）。
@@ -1122,8 +1144,8 @@ server {
 
 ### `manage.py`（统一启动管理器）
 
-- 同时托管前端与后端两个子进程，实时转发两路日志到终端并写入 `logs/`；停止时先前端后后端，超时强杀进程树。
-- `--dev` / `--prod` 选择前端环境；不带参数时交互询问。
+- dev 模式同时托管前端与后端两个子进程，实时转发两路日志到终端并写入 `logs/`；prod 模式只启动后端并构建 `whs/dist`，静态文件由 nginx 托管；停止时先前端后后端，超时强杀进程树。
+- `--dev` / `--prod` 选择运行模式；不带参数时交互询问。
 - 需要 `backend/venv` 与 `whs/node_modules` 已存在（缺失会在启动前检查并提示）。
 
 ### `express_set_perm.py`（慎用）
@@ -1167,7 +1189,7 @@ python SMTP/mail_server.py
 - **数据库**：无外键、无跨语句事务；部分业务（注册、注销、关注）中途失败可能留下部分写入。
 - **考试接口**：`/api/exam/answer` 不再返回对错与得分（只回「已保存」），每题只能提交一次；交卷后禁止再写；`can_answer` 在校验层强制；管理员改分 / 重置导致未达标时会撤销 `passed`、把仅等于 2 的权限降回 1 并移除白名单；主账号玩家名必须通过复核（正版走 Mojang 存在性校验，离线进入管理员复核）后才能继续考试与加白。
 - **小号**：每个自然年最多新建 2 个（每年 1 月 1 日 00:00 本地时间刷新，删除不退还额度）；正版小号需 Mojang 存在性校验，离线小号不校验。
-- **上传台账**：新上传都会登记到 `data/database/upload_data.db` 的 `uploads` 表；功能上线前的历史文件只有头像与考试附件能按归属补登记，维基 / Markdown 历史文件无法追溯；配额检查与登记之间非原子，并发上传可能小幅超额。
+- **上传台账**：新上传都会登记到 `data/database/upload_data.db` 的 `uploads` 表；功能上线前的历史文件只有头像与考试附件能按归属补登记，维基 / Markdown 历史文件无法追溯；配额检查、落盘与登记在同一进程锁临界区内完成；多 worker 部署仍需台账预扣。
 - **AI**：`/api/ai/chat` 每 uid 每分钟最多 3 次（permission=4 不限），限流为进程内内存态；单轮最长 10 分钟、累计文本上限 4 MiB；SSE 事件队列有界。站点按用户网站等级发送权限，工具实际上限由 hub 的 `peer_access.whs_webpage.permission` 决定（部署示例为 2）。
 - **WS（后端 ↔ MCDR）**：必须同时配置 `data/config.json` 的 `ws_token` 与 `config/mcdr2web/mcdr2web.json` 的 `ws_token`；后端未配置时 WS 服务不启动；带 `Origin` 头的连接会被拒绝。
 - **安全响应头**：后端统一下发 `nosniff`、`Referrer-Policy`、`X-Frame-Options`、`Permissions-Policy` 与 **CSP（Report-Only）**；观察无违规后可切换为强制模式。
@@ -1290,8 +1312,8 @@ location /api/map/ {
 | 检查名称 | 校验内容 | 本地对应命令 |
 |----------|----------|--------------|
 | `前端 · 依赖安装与生产构建` | `npm ci`（严格按 `package-lock.json`）→ `npm audit --omit=dev --audit-level=high` → `vite build` → 校验 `dist/index.html` 与 JS 产物 | `cd whs && npm ci && npm audit --omit=dev --audit-level=high && npm run build` |
-| `后端 · 启动与接口冒烟` | 全仓 Python 语法编译 → `pip-audit -r backend/requirements.txt` → 真实启动 uvicorn（含 lifespan、6 个数据库连接、MCDR WS 命令服务）→ 检查 `/`、`/api/whs`、未登录 401、错误账密 401、`/api/ai/status` 匿名只返回 `enabled/available`、`/docs` `/redoc` `/openapi.json` 404、维基页面 / 搜索、工程接口离线 / 未登录行为、未知路由 404、错误方法 405 → WS hello token 握手（错误 token 4401）/ `ping` / 未知指令 → 日志无 Traceback | `python .github/scripts/backend_smoke.py` |
-| `数据层 · 建库与增删查冒烟` | 考试 YAML 解析（合法 / 非法用例）、轨交路线图数据校验（引用 / 坐标 / 颜色 / 缺字段等非法用例）、`§` 颜色代码剥离、**六个** SQLite 库建表与增删查改（含 `uploads` 台账、`alt_creations`、`token_version` 迁移）、维基欢迎页种子与搜索、乐观锁 / 重定向等行为 | `python .github/scripts/data_smoke.py` |
+| `后端 · 启动与接口冒烟` | 全仓 Python 语法编译 → `pip-audit -r backend/requirements.txt` → 真实启动 uvicorn（含 lifespan、7 个数据库连接、MCDR WS 命令服务）→ 检查 `/`、`/api/whs`、未登录 401、错误账密 401、`/api/ai/status` 匿名只返回 `enabled/available`、`/docs` `/redoc` `/openapi.json` 404、维基页面 / 搜索、工程接口离线 / 未登录行为、未知路由 404、错误方法 405 → WS hello token 握手（错误 token 4401）/ `ping` / 未知指令 → 日志无 Traceback | `python .github/scripts/backend_smoke.py` |
+| `数据层 · 建库与增删查冒烟` | 考试 YAML 解析（合法 / 非法用例）、轨交路线图数据校验（引用 / 坐标 / 颜色 / 缺字段等非法用例）、`§` 颜色代码剥离、**七个** SQLite 库建表与增删查改（含 `uploads` 台账、`alt_creations`、`token_version` 迁移、`SecurityDatabase` 安全表）、维基欢迎页种子与搜索、乐观锁 / 重定向等行为 | `python .github/scripts/data_smoke.py` |
 | `MCDR 插件 · 清单 / 导入 / 打包校验` | `mcdreforged pack` 校验插件清单并生成 `.mcdr` → 用最小桩模块替代未入库依赖后导入插件 → 检查命令表、`tick query` / `list` 解析函数、工程桥接（signup 桩：缺失提示 / 创建 / 认领 / 完成 / 更新 / 删除 / 错误码）与打包产物内容 | 先安装 `mcdreforged` + `websockets`，再 `python .github/scripts/mcdr_check.py --packed <pack 输出目录>` |
 
 ### 14.4 本地复跑与副作用

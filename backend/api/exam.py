@@ -8,8 +8,9 @@ from fastapi import APIRouter, Body, Depends, File, Form, UploadFile
 from fastapi.responses import FileResponse
 
 from data.exam import ExamConfigError, save_exam_config
+from image_utils import UnsupportedImageError, normalize_image
 from mojang import lookup_premium_name
-from upload_store import delete_upload, enforce_quota, register_upload
+from upload_store import delete_upload, save_upload_atomic
 
 from main import (
     ERROR_STATUS,
@@ -560,28 +561,18 @@ async def exam_upload(
     data = await file.read(MAX_EXAM_UPLOAD_SIZE + 1)
     if len(data) > MAX_EXAM_UPLOAD_SIZE:
         return _error_response("exam_upload_too_large", 413)
-    # 配额在落盘前校验；超出抛 UploadError（main 的全局处理器翻译成双语响应）
-    enforce_quota(user, len(data))
-    filename = f"u{user['uid']}_q{question_id}_{uuid.uuid4().hex}{ext}"
-    EXAM_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    path = EXAM_UPLOAD_DIR / filename
+    # 按字节识别真实格式并重编码：附件会被管理员下载打开，不能托管伪装文件
     try:
-        path.write_bytes(data)
-        register_upload(
-            user,
-            "exam_attachment",
-            filename,
-            len(data),
-            original_name=file.filename or "",
-            data=data,
-        )
-    except Exception:
-        if path.is_file():
-            try:
-                path.unlink()
-            except OSError:
-                pass
-        raise
+        data = normalize_image(data, max_edge=1600, quality=88)
+        ext = ".jpg"
+    except UnsupportedImageError:
+        return _error_response("exam_upload_unsupported", 400)
+    filename = f"u{user['uid']}_q{question_id}_{uuid.uuid4().hex}{ext}"
+    # 配额、落盘、台账登记在同一临界区完成（M-3）
+    save_upload_atomic(
+        user, "exam_attachment", EXAM_UPLOAD_DIR, filename, data,
+        original_name=file.filename or "",
+    )
     return {"success": True, "attachment": filename}
 
 
@@ -657,27 +648,18 @@ async def admin_upload_exam_image(
     data = await file.read(MAX_EXAM_IMAGE_SIZE + 1)
     if len(data) > MAX_EXAM_IMAGE_SIZE:
         return _error_response("exam_image_too_large", 413)
-    enforce_quota(user, len(data))
-    filename = f"cfg_{uuid.uuid4().hex}{ext}"
-    EXAM_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
-    path = EXAM_IMAGE_DIR / filename
+    # 附图会渲染给全体考生，必须确认真实格式并重编码，杜绝伪装文件
     try:
-        path.write_bytes(data)
-        register_upload(
-            user,
-            "exam_image",
-            filename,
-            len(data),
-            original_name=file.filename or "",
-            data=data,
-        )
-    except Exception:
-        if path.is_file():
-            try:
-                path.unlink()
-            except OSError:
-                pass
-        raise
+        data = normalize_image(data, max_edge=1600, quality=88)
+        ext = ".jpg"
+    except UnsupportedImageError:
+        return _error_response("exam_image_unsupported", 400)
+    filename = f"cfg_{uuid.uuid4().hex}{ext}"
+    # 配额、落盘、台账登记在同一临界区完成（M-3）
+    save_upload_atomic(
+        user, "exam_image", EXAM_IMAGE_DIR, filename, data,
+        original_name=file.filename or "",
+    )
     return {
         "success": True,
         "filename": filename,
@@ -712,27 +694,12 @@ async def admin_upload_exam_doc(
     data = await file.read(MAX_EXAM_DOC_SIZE + 1)
     if len(data) > MAX_EXAM_DOC_SIZE:
         return _error_response("exam_doc_too_large", 413)
-    enforce_quota(user, len(data))
     filename = f"cfg_doc_{uuid.uuid4().hex}.docx"
-    EXAM_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
-    path = EXAM_IMAGE_DIR / filename
-    try:
-        path.write_bytes(data)
-        register_upload(
-            user,
-            "exam_doc",
-            filename,
-            len(data),
-            original_name=file.filename or "",
-            data=data,
-        )
-    except Exception:
-        if path.is_file():
-            try:
-                path.unlink()
-            except OSError:
-                pass
-        raise
+    # 配额、落盘、台账登记在同一临界区完成（M-3）
+    save_upload_atomic(
+        user, "exam_doc", EXAM_IMAGE_DIR, filename, data,
+        original_name=file.filename or "",
+    )
     return {
         "success": True,
         "filename": filename,
