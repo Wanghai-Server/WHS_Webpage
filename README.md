@@ -7,7 +7,7 @@
 - 中英文双语切换（vue-i18n + 维基内容按语言实时请求后端）
 - 深色 / 浅色主题，响应式布局
 - 前端生产模式由 Vite 构建，后端只提供 `/api/*`，静态资源需单独托管（见「部署」）
-- 统一启动器：根目录 `manage.py` 同时拉起前端与后端，收集两路日志并统一关停
+- 统一启动器：根目录 `manage.py` 在 dev 模式下同时拉起前端（Vite dev）与后端；prod 模式先构建 `whs/dist` 再只启动后端（不启动 Vite 服务），静态资源由 nginx 直接托管；统一收集日志并关停
 - 统一 Markdown 体系：全站共用一套渲染管线（`§` 颜色、LaTeX、mermaid、代码语法高亮）与通用 Markdown 编辑器（编辑 / 预览、语法工具条、附件上传）
 
 ---
@@ -19,7 +19,7 @@
 3. 技术栈
 4. 项目结构
 5. 快速开始
-6. HTTP API（共 113 条）
+6. HTTP API（共 128 条）
 7. WebSocket 协议（后端 ↔ MCDR）
 8. MCDR 插件
 9. 数据层（SQLite）
@@ -36,9 +36,9 @@
 
 ```
 浏览器（Vue 3 SPA）
-   │  静态资源：Vite dev/preview 或生产环境 nginx/Caddy 托管 whs/dist
-   │  HTTP /api/* ──(dev/preview 代理 或 反向代理)──▶ FastAPI（uvicorn 127.0.0.1:7777）
-   │                                                  ├─ 7 个数据库单例 → data/database/*.db（sqlite3，无 ORM）
+   │  静态资源：开发用 Vite dev；生产由 nginx 直接托管 whs/dist（npm run preview 仅手动可选本地预览）
+   │  HTTP /api/* ──(dev 由 Vite 代理；生产由 nginx 反代)──▶ FastAPI（uvicorn 127.0.0.1:7777）
+   │                                                  ├─ 7 个 SQLite 库文件 / 8 个数据库实例 → data/database/*.db（sqlite3，无 ORM）
    │                                                  ├─ 上传目录 data/{avatar,exam_image,exam_upload,wiki_upload,markdown_upload}
    │                                                  ├─ WsCommandServer（127.0.0.1:<ws_port>，默认 8765）
    │                                                  │    ⇅ JSON：{request_id, command|success, data}
@@ -48,9 +48,9 @@
 
 要点：
 
-- 后端单进程运行，数据库、验证码、登录失败计数、服务器状态缓存等均为**进程内状态**（见「已知限制」）。
+- 后端单进程运行，数据库连接、验证码、登录失败计数、服务器状态缓存等均为**进程内状态**（见「已知限制」）。
 - WS 服务只监听环回地址，仅用于**后端 ↔ MCDR 插件**通信；浏览器不参与 WebSocket，前端通过 HTTP 轮询服务器状态。
-- `manage.py` 是推荐的本地启动方式；生产部署也可以直接 `uvicorn` + 独立静态托管。
+- `manage.py` 是推荐的本地启动方式：dev 模式拉起 Vite dev + 后端；prod 模式先构建 `whs/dist`、再只启动后端，不启动任何 Vite 服务，静态文件由 nginx 直接托管 `whs/dist` 并反代 `/api`。生产部署也可以直接 `uvicorn` + nginx。
 
 ---
 
@@ -72,8 +72,8 @@
 - 注册：分三步完成——① 邮箱 + 邮箱验证码 + 人机验证（不写数据库，验证通过后由后端在内存签发一次性注册凭证）；② 用户名 + 密码（前端 SHA-256 后传输，提交前校验强度）；③ 完善资料（头像 / 性别单选 / 生日，可留空 = 不透露）。第二步创建账号成功后才写数据库。
 - 注册密码强度：至少 8 位、包含数字、同时包含大写和小写字母；未失焦时未满足项为灰色，失焦后标红、满足项标绿；下方进度条 + 低/中/高等级（等级只在三条要求全部满足后按熵估算计算），不满足强度拒绝提交。密码允许数字、字母与常见特殊字符（ASCII，含 `!@#$%^&*` 等）；特殊字符不强制要求，但会计入字符池熵估算、提升强度等级，UI 中作为第 4 条“可选”检查项展示（缺失不标红、不拦截提交）。
 - 注册验证码：连续错误 5 次锁定该邮箱 1 小时（发送与校验都拒绝）；发送失败时后端回滚内存中的验证码与 60s 冷却，允许立即重试。
-- 登录：账密模式（邮箱 / UID / 用户名 + 密码）或邮箱验证码模式；连续输错 5 次自动锁定账号。
-- 密码安全：前端先 SHA-256，后端再加随机盐存储（`salt$hash`）；原始密码不出浏览器。
+- 登录：账密模式（邮箱 / UID / 用户名 + 密码）或邮箱验证码模式；15 分钟内连续失败达 5 次会触发临时登录限流（不写库锁定账号）。
+- 密码安全：前端先 SHA-256，后端再以 scrypt + 随机盐存储（`scrypt$N$r$p$salt$hash`，兼容旧 `salt$hash` 并在登录成功后透明升级）；原始密码不出浏览器。
 - 登录态：HttpOnly 会话 Cookie（`whs_token`，HMAC-SHA256 自签令牌，JWT 风格，无第三方依赖，24 小时绝对有效）+ 双提交 CSRF；脚本 / API 客户端也可用 `Authorization: Bearer <token>`。`token_version` 支持服务端立即吊销（改密 / 重置 / 登出 / 封禁）。
 - 账号状态：`banned`（封禁）/ `locked`（锁定）由统一依赖拦截，受保护接口一律 403。
 - 用户主页：昵称 / 生日 / 性别 / Markdown 简介 / 头像；关注与粉丝列表；UID 复制。
@@ -97,7 +97,7 @@
 - 系统消息（管理员发布，Markdown）与定向消息（玩家通知）。
 - 标题 / 正文均为双语对象 `{ zh, en }`：列表与详情按站点语言展示，缺失语言自动回退另一种；旧消息只有中文时，英文界面显示中文。发布 / 编辑对话框用统一语言切换（同一开关同时控制标题与正文）。
 - 已读状态按用户记录（`read_uids`），未读数量徽标；管理员编辑消息后全员重新未读。
-- 「全部已读」按钮一键清除未读（透明无边框、扫把图标；手机端仅图标）。
+- 「全部已读」按钮清除最新系统消息与最新定向消息（各 50 条）的未读（透明无边框、扫把图标；手机端仅图标）。
 - 管理员可发布 / 编辑 / 删除自己发布的系统消息；用户可查看消息详情。
 - 发布 / 编辑对话框使用统一 Markdown 编辑器（编辑 / 预览标签页、语法工具条、上传 / 粘贴 / 拖拽），预览与详情使用同一渲染管线，表格、代码块、LaTeX、mermaid、颜色代码等所见即所得。
 
@@ -133,7 +133,7 @@
 ### 全站搜索
 
 - 顶部导航搜索（桌面端）：滑入式小面板，防抖实时建议，Wiki 页面与用户分组展示；标题 / 用户名 / 玩家名 / UID 完全相等时直接打开对应页面。手机端导航搜索按钮直接进入 `/search`。
-- `/search` 全量搜索页：一次请求同时检索 Wiki（FTS5 + 摘要）、用户（用户名 / uid / 玩家名 / 昵称 / 小号名）与反馈（标题 / 正文 + 命中摘要）；结果按「Wiki / 用户 / 反馈」标签页分组展示。
+- `/search` 全量搜索页：一次请求同时检索 Wiki（FTS5 + 摘要）、用户（用户名 / uid / 玩家名 / 昵称 / 小号名）与反馈（标题 / 正文 + 命中摘要）；未登录时用户结果为空（登录后才返回成员结果）；结果按「Wiki / 用户 / 反馈」标签页分组展示。
 
 ### 反馈中心
 
@@ -193,9 +193,9 @@
 | 层级 | 技术 |
 |------|------|
 | 前端框架 | Vue 3（Composition API + `<script setup>`） |
-| 构建 / 开发服务器 | Vite 8（`/api` 在 dev 与 preview 下均代理到 `127.0.0.1:7777`） |
+| 构建 / 开发服务器 | Vite 8（`/api` 在 dev 与手动本地 preview 时均代理到 `127.0.0.1:7777`；生产由 nginx 反代，不使用 Vite 服务） |
 | 路由 | Vue Router 5（history 模式，页面全部懒加载） |
-| 国际化 | vue-i18n 9 |
+| 国际化 | vue-i18n 11 |
 | 图标 / 动画 / 3D | lucide-vue-next / animejs / skinview3d |
 | Markdown | markdown-it + 自研统一渲染管线（§ 颜色、标题 id、目录、媒体、代码块语言栏）；highlight.js（代码高亮）、KaTeX（LaTeX）、mermaid（图表），三者均按需懒加载 |
 | DOCX 渲染 | mammoth（考试说明文档）+ DOMPurify 3（HTML 白名单消毒） |
@@ -217,10 +217,11 @@
 
 ```
 WHS_Webpage/
-├── manage.py                        # 统一启动管理器（前端 dev/prod + 后端 + 日志收集 + 统一关停）
+├── manage.py                        # 统一启动管理器（dev：Vite dev + 后端；prod：构建 dist + 仅后端；日志收集 + 统一关停）
 ├── README.md
 ├── CONTRIBUTING.md                  # 贡献指南：PR 要求 / main 分支保护 / 前后端可复用代码
 ├── LICENSE
+├── maintenance.html                 # 单文件维护页（不参与 Vite 构建，可由 nginx 在维护时返回）
 ├── .github/                         # GitHub 配置与 CI
 │   ├── CODEOWNERS                   # 默认审核人（PR 自动请求审核）
 │   ├── PULL_REQUEST_TEMPLATE.md     # PR 模板（变更类型 / 验证方式 / 截图 / 核对清单）
@@ -234,19 +235,27 @@ WHS_Webpage/
 │       ├── data_smoke.py
 │       └── mcdr_check.py
 ├── express_set_perm.py              # 运维脚本：离线修改用户权限（直接写 SQLite，慎用）
-├── unlock_user.py                   # 运维脚本：离线解锁账号（尚未纳入版本库）
+├── unlock_user.py                   # 运维脚本：离线解锁账号（直接读写 SQLite）
 │
 ├── backend/                         # 后端（FastAPI）
 │   ├── main.py                      # 组合根：数据库实例、token/密码/hCaptcha/SMTP、考试判分、
 │   │                                #   错误码表、全局异常处理、lifespan、路由注册
 │   ├── ws_server.py                 # 与 MCDR 插件通信的 WS 命令服务（127.0.0.1:<ws_port>）
 │   ├── ai_peer.py                   # GamesAI hub 客户端（lifespan 常驻连接 / 请求 / 流事件 / 取消）
+│   ├── security.py                  # 通用安全工具：限流 / CSRF / 请求体上限 / 安全响应头
+│   ├── ip_security.py               # 可信代理 IP 解析、脱敏、会话访问记录
+│   ├── login_security.py            # 登录 IP 风险判定（新国家 / 新城市等）
+│   ├── geoip_service.py             # 离线 GeoIP 查询（DB-IP Lite）
+│   ├── image_utils.py               # 图片真实格式校验与安全重编码
+│   ├── mojang.py                    # Mojang 正版玩家名校验
+│   ├── upload_store.py              # 上传台账 / 配额校验 / 用量统计
 │   ├── requirements.txt
 │   ├── api/                         # 路由层（按业务拆分，共 128 条路由）
 │   │   ├── __init__.py
 │   │   ├── site.py                  # 服务状态 / 站点公开配置
 │   │   ├── auth.py                  # 验证码 / 注册 / 登录 / 账号信息 / 解锁
-│   │   ├── user.py                  # 用户主页 / 关注 / 资料 / 邮箱 / 密码 / 注销 / 封禁 / 权限 / 游戏账户
+│   │   ├── security.py              # 登录记录 / 安全会话 / 全部登出 / 管理端安全审计
+│   │   ├── user.py                  # 用户主页 / 关注 / 资料 / 邮箱 / 密码 / 注销 / 封禁 / 权限 / 游戏账户 / 上传台账
 │   │   ├── avatar.py                # 头像上传与读取
 │   │   ├── message.py               # 系统消息 / 定向消息 / 已读 / 消息管理
 │   │   ├── exam.py                  # 入服考试（考生端 + 管理端）
@@ -255,8 +264,9 @@ WHS_Webpage/
 │   │   ├── ai.py                    # 站内 AI 助手（状态 / SSE 提问 / 取消）
 │   │   ├── transit.py               # 轨交路线图（读取 / 提交 / 回退 / 校验；追加式版本库）
 │   │   ├── server.py                # 服务器实时状态
+│   │   ├── map.py                   # 在线地图配置 / 短期鉴权 / 在线玩家数
 │   │   ├── search.py                # 全站搜索（Wiki + 用户 + 反馈）
-│   │   ├── wiki.py                  # 维基（页面 / 修订 / 重定向 / 消歧义 / 媒体）
+│   │   ├── wiki.py                  # 维基（页面 / 修订 / 重定向 / 消歧义 / 媒体 / 文档导入）
 │   │   ├── markdown.py              # 全站 Markdown 编辑器媒体上传 / 读取
 │   │   └── media_upload.py          # 媒体上传共享工具（白名单 / 大小限制 / 落盘 / 读取）
 │   └── venv/                        # Python 虚拟环境（不入库）
@@ -269,20 +279,26 @@ WHS_Webpage/
 │   ├── transit.yml                  # 轨交路线图运行时版本库（不入库，启动自建）
 │   ├── exam.py                      # 试卷 YAML 的加载 / 校验 / 写入
 │   ├── exam.yml                     # 当前试卷（不入库，管理端在线编辑即覆盖本文件）
+│   ├── geoip/                       # 离线 GeoIP 数据库（不入库）
 │   ├── main/
 │   │   └── database/
 │   │       ├── basic_database.py    # 数据库抽象基类（路径规范化、连接生命周期、线程安全包装）
-│   │       ├── user_database.py     # users / user_info 表 + 迁移 + 游戏账户
+│   │       ├── user_database.py     # users / user_info / alt_creations 表 + 迁移 + 游戏账户
 │   │       ├── message_database.py  # messages 表
 │   │       ├── exam_database.py     # exam_answers / exam_profiles 表
 │   │       ├── wiki_database.py     # pages / revisions / redirects / FTS5 + 消歧义构建
-│   │       └── feedback_database.py # feedback / feedback_comments 表 + 分页/搜索
+│   │       ├── feedback_database.py # feedback / feedback_comments 表 + 分页/搜索
+│   │       ├── upload_database.py   # uploads 上传台账表 + 配额统计
+│   │       ├── security_database.py # login_events / user_ip_history / user_sessions / login_challenges
+│   │       └── text_utils.py        # 剥离 MC § 颜色 / 格式代码
 │   ├── database/                    # SQLite 运行时文件（不入库）
 │   │   ├── basic_user_data.db
 │   │   ├── basic_message_data.db
 │   │   ├── exam_data.db
 │   │   ├── wiki.db
-│   │   └── feedback.db
+│   │   ├── feedback.db
+│   │   ├── upload_data.db
+│   │   └── security_data.db
 │   ├── avatar/                      # 头像文件（不入库）
 │   ├── exam_image/                  # 试卷附图 / 说明文档（不入库）
 │   ├── exam_upload/                 # 答题附件（不入库）
@@ -292,8 +308,9 @@ WHS_Webpage/
 ├── whs/                             # 前端（Vue 3 + Vite）
 │   ├── index.html
 │   ├── package.json
-│   ├── vite.config.js               # dev / preview 均代理 /api → 127.0.0.1:7777
+│   ├── vite.config.js               # dev / preview 代理 /api → 127.0.0.1:7777、/map3d → 127.0.0.1:8100
 │   ├── public/                      # 静态资源（icons 等）
+│   ├── tests/                       # Node 内置单测（node --test）：轨交布局 / 三方合并
 │   ├── dist/                        # 生产构建产物（不入库）
 │   └── src/
 │       ├── main.js                  # 入口：挂载 router / i18n
@@ -313,8 +330,12 @@ WHS_Webpage/
 │       │   ├── useEmailCode.js      # 邮箱验证码发送 / 冷却 / 重置人机验证（统一封装）
 │       │   ├── usePasswordStrength.js # 密码强度规则、低/中/高等级与熵估算
 │       │   ├── useProjectPlayer.js  # 工程账号选择记忆（仅 localStorage）
+│       │   ├── loginRedirect.js     # 登录回跳地址安全校验（防开放重定向）
+│       │   ├── sanitizeHtml.js      # docx 预览 HTML 消毒（DOMPurify）
+│       │   ├── security.js          # 登录记录 / 安全会话 / 全部登出 API
 │       │   ├── ai/api.js            # AI 助手接口（状态 / 账号 / SSE 流式提问 / 取消）
 │       │   ├── transitLayout.js     # 轨交示意图布局（15° 量化 / 贝塞尔圆角 / 站名避让）
+│       │   ├── transitMerge.js      # 轨交数据三方合并（与 data/transit.py 同语义）
 │       │   ├── sha256.js            # 前端密码哈希
 │       │   ├── clipboard.js
 │       │   ├── markdown/            # 统一 Markdown 体系
@@ -349,6 +370,7 @@ WHS_Webpage/
 │   ├── mcdreforged.plugin.json      # 插件元数据
 │   ├── mcdr2web/__init__.py         # WS 客户端：连接 / 重连 / 双向请求、RCON 采集、命令注册、工程桥接（signup）
 │   ├── requirements.txt             # websockets
+│   ├── signup/                      # 工程桥接依赖（本地目录，未入库，可选）
 │   ├── whitelist_api/               # 依赖插件（本地目录，未入库）
 │   └── online_player_api/           # 依赖插件（本地目录，未入库）
 │
@@ -384,14 +406,19 @@ WHS_Webpage/
 | `ws_token` | MCDR 插件连接 WS 时使用的共享 token；**留空则后端不启动 WS 服务**，需与 `mcdr2web.json` 的 `ws_token` 完全一致（生成：`python -c "import secrets; print(secrets.token_hex(24))"`） |
 | `auth.cookie_secure` | 会话 Cookie 的 `Secure` 属性：`"auto"`（默认，按请求 scheme / `X-Forwarded-Proto` 判断）、`true` 或 `false` |
 | `security.trusted_proxies` | 可信反向代理 CIDR 列表；只有来自这些地址的 `X-Real-IP` 才会被采信（默认仅 loopback） |
+| `security.real_ip_header` | 可信代理传入客户端地址的请求头名（默认 `X-Real-IP`） |
+| `security.geoip.enabled` | 是否启用离线 GeoIP（默认 `true`；数据库缺失或加载失败时降级为 unknown，不阻塞登录） |
 | `security.geoip.database` | 离线 mmdb 路径（默认 `data/geoip/dbip-city-lite.mmdb`；缺失时 GeoIP 降级为 unknown，不阻塞登录） |
 | `security.login_ip.mode` | `risk`（默认，异地风险触发邮箱验证）/ `passive`（只记录）/ `off` |
+| `security.login_ip.lookback_days` / `challenge_new_country` / `notify_medium` | 登录风险判定回看天数（默认 180）、新国家是否触发验证码挑战（默认 `true`）、中等风险是否邮件提醒（默认 `true`） |
 | `security.retention.*` | 登录事件 / 会话 / IP 历史保留天数（默认 180 / 30 / 180） |
 | `gamesai.enabled` | 是否启用站内 AI 助手（默认 `false`） |
 | `gamesai.url` | GamesAI hub 的 WS / WSS 地址（默认 `ws://127.0.0.1:8080`，只允许后端连接） |
 | `gamesai.app` / `gamesai.server` | peer 身份与节点名，默认均为 `whs_webpage` |
-| `gamesai.token` | hub 为官网节点签发的 token，只放在后端，不能下发前端；也可用环境变量 `WHS_GAMESAI_TOKEN` 覆盖（优先于配置文件，便于用密钥管理下发） |
+| `gamesai.token` | hub 为官网节点签发的 token，只放在后端，不能下发前端；配置为空时会回退环境变量 `WHS_GAMESAI_TOKEN`（配置文件非空时优先） |
 | `gamesai.connect_timeout` / `request_timeout` / `stream_idle_timeout` | 连接、单次请求、流空闲超时（秒） |
+
+**在线地图（可选）**：`data/config.json` 的 `map` 段不会由默认配置自动生成，需要部署时手工加入；未配置时使用内置默认值（`bluemap_base=http://127.0.0.1:8100`、`bluemap_viewer=/map3d/`、`maps=["world"]`、`start_y=80`、`viewer_ttl=600`）。可选字段：`maps`、`default`、`timeout`、`cookie_name`、`viewer_ttl`、`cookie_secure`、`start_y`。地图 Cookie 的 `cookie_secure` 只从 `map` 段读取，与 `auth.cookie_secure` 独立；站点为 HTTPS 时应显式设为 `true`。部署步骤见「在线地图」一节。
 
 **`data/whs_config.json`（公开）**
 
@@ -404,7 +431,7 @@ WHS_Webpage/
 
 **hCaptcha 注意事项**：site key 只在控制台登记的域名下生效。本地开发用 `localhost` 时需要在 [hCaptcha 控制台](https://dashboard.hcaptcha.com/) 把 `localhost` 加入允许域名，否则会提示 `localhost detected`。
 
-**试卷**：`data/exam.yml` 由管理端在线编辑（`PUT /api/admin/exam/config` 会校验后覆盖写入），也可手工编辑，重启无需重启服务（每次读取即时生效）。
+**试卷**：`data/exam.yml` 由管理端在线编辑（`PUT /api/admin/exam/config` 会校验后覆盖写入），也可手工编辑，无需重启服务（每次读取即时生效）。
 
 **接入 GamesAI（AI 助手）**
 
@@ -444,7 +471,7 @@ GamesAI hub 侧需要同时放行这个 peer：
 
 - 首次接入时先把 `gamesai.token` 留空、`enabled` 设为 `true` 并启动后端；后端会以 `enroll: true` 连接 hub，hub 才会记录 pending。
 - 然后在 hub 执行 `!!gamesai node pending` 确认能看到 `whs_webpage`，再执行 `!!gamesai node token whs_webpage` 签发 token，把结果填进 `gamesai.token` 后重启后端。
-- `gamesai.token` 也支持用环境变量 `WHS_GAMESAI_TOKEN` 覆盖（配置文件非空时优先用配置文件）；两者都为空时按 enroll 模式连接。**token 等同 root 凭据**：注意配置文件 ACL、定期轮换、不要进日志 / 备份 / 版本库，跨机部署必须用 WSS。
+- `gamesai.token` 以配置文件为准，配置文件为空时才回退环境变量 `WHS_GAMESAI_TOKEN`；两者都为空时按 enroll 模式连接。**token 等同 root 凭据**：注意配置文件 ACL、定期轮换、不要进日志 / 备份 / 版本库，跨机部署必须用 WSS。
 - `gamesai.enabled` 按严格布尔解析（`"false"` / `"0"` 视为关闭）；`gamesai` 段类型错误时 AI 单独降级（跳过连接并打印明确错误），不影响站点启动。
 - 状态里出现「节点待授权 / enroll_pending」或关闭码 4007，说明还没有签发 token；4001 / 4008 表示 token 未知、被撤销或已过期；4005 表示 hub 的 `allow_app_id` 没有放行 `whs_webpage`。这些都属于不可恢复错误，后端会停止自动重连并给出提示。
 - 写了 `peer_access.whs_webpage` 后，`ai` 默认是 `false`、`permission` 默认是 `0`，所以必须显式写 `ai: true` 和合适的 `permission`。
@@ -457,7 +484,7 @@ GamesAI hub 侧需要同时放行这个 peer：
 
 ### 5.3 一键启动（推荐）
 
-根目录的 `manage.py` 在 dev 模式下拉起前端与后端两个子进程，把两路日志实时输出到终端，并统一关停；生产模式只启动后端并构建 `whs/dist`，静态文件由 nginx 托管：
+根目录的 `manage.py` 在 dev 模式下拉起 Vite 前端开发服务器与后端两个子进程，把两路日志实时输出到终端，并统一关停；prod 模式先执行 `npm run build` 生成 `whs/dist`，随后只启动后端，**不启动 Vite（包括 `vite preview`）**；生产静态文件由 nginx 直接托管 `whs/dist`，并将 `/api` 反代到后端：
 
 ```bash
 python manage.py            # 交互选择前端环境（1=开发，2=生产，回车默认开发）
@@ -468,7 +495,7 @@ python manage.py --prod     # 生产：先 npm run build，随后只启动后端
 启动后：
 
 - 后端：<http://127.0.0.1:7777>（API；`GET /` 返回 JSON 服务状态）
-- 前端：<http://localhost:5173>（开发服务器 / dist 预览服务，`/api` 自动代理到后端）
+- 前端（仅 dev 模式）：<http://localhost:5173>（Vite dev，`/api` 自动代理到后端）；prod 模式没有 Vite 进程，访问地址由 nginx 站点决定（托管 `whs/dist` 并反代 `/api`）
 - MCDR WS：`127.0.0.1:8765`（仅本机，插件用）
 
 停止方式：
@@ -476,7 +503,7 @@ python manage.py --prod     # 生产：先 npm run build，随后只启动后端
 - 在终端输入 `stop` / `quit` / `exit` 回车；
 - 或按 `Ctrl+C`（`Ctrl+Break` 亦可）。
 
-脚本会**先终止前端、再终止后端**，随后退出，不会留下 node / python 孤儿进程。
+开发模式下脚本会先终止前端、再终止后端；生产模式只停止后端。随后退出，不会留下 `manage.py` 拉起的 node / python 子进程。
 
 日志：
 
@@ -485,7 +512,7 @@ python manage.py --prod     # 生产：先 npm run build，随后只启动后端
 
 行为约定：
 
-- 生产模式构建失败时不会启动后端；任一子进程意外退出时，其余服务一并停止。
+- 生产模式构建失败时不会启动后端；dev 模式下任一子进程意外退出时，其余服务一并停止（prod 模式只跟踪后端）。
 - 首次使用需先在 `whs/` 执行 `npm install`、在 `backend/` 创建 venv 并安装依赖（否则脚本会给出明确提示）。
 
 ### 5.4 手动启动
@@ -508,14 +535,16 @@ cd whs
 npm install                    # 仅首次
 npm run dev                    # 开发服务器（默认 5173）
 npm run build                  # 生产构建，产物在 whs/dist/
-npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173）
+npm run preview                # 仅本地预览生产构建（--host 0.0.0.0 --port 5173；非生产部署方式）
 ```
+
+> 生产部署不启动 Vite：由 nginx 直接托管 `whs/dist` 并反代 `/api`（见 §11.3）；`npm run preview` 仅用于本机手动预览构建产物，不能替代生产 nginx。
 
 ### 5.5 接入 MCDR（可选）
 
 服务器状态、在线名单、白名单联动依赖 MCDR 插件：
 
-1. 将 `mcdr_connecter_plugin/` 下的 `mcdr2web` 与两个依赖插件 `whitelist_api`、`online_player_api` 放入 MCDR 的 `plugins/` 目录（后两者不在版本库中，需从开发机 / 上游获取）。
+1. 将 `mcdr_connecter_plugin/` 下的 `mcdr2web` 与两个依赖插件 `whitelist_api`、`online_player_api` 放入 MCDR 的 `plugins/` 目录（后两者不在版本库中，需从开发机 / 上游获取）；如需工程管理桥接，另放入可选的 `signup`（≥ 1.6.0，同样未入库）。
 2. 安装依赖：`pip install websockets`（插件自身的 `requirements.txt`）；`whitelist_api` 必须 **≥ 2.0.0**（1.4.0 会被 MCDR 依赖检查拒绝并卸载插件）。
 3. 首次加载会生成 `config/mcdr2web/mcdr2web.json`（插件数据目录，位于 MCDR 工作目录下），默认：
 
@@ -536,11 +565,11 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 - 前缀：全部接口挂在 `/api/*`（另有 `GET /` 返回服务状态 JSON）。
 - 鉴权：
   - 浏览器使用 **HttpOnly 会话 Cookie**（`whs_token`，登录/注册时由后端 `Set-Cookie` 下发，24 小时绝对有效）；脚本 / API 客户端仍可用 `Authorization: Bearer <token>`；两者都经 `token_version` 校验，改密 / 重置密码 / 登出后旧令牌立即失效。
-  - 写请求（POST/PUT/PATCH/DELETE）需带**双提交 CSRF 头** `X-CSRF-Token`（值取自可读 Cookie `whs_csrf`）；登录 / 注册 / 找回密码 / 发码等无会话接口豁免；前端 `main.js` 的 fetch 拦截器会自动附加。
+  - **携带 `whs_token` Cookie 的写请求**（POST/PUT/PATCH/DELETE）需带**双提交 CSRF 头** `X-CSRF-Token`（值取自可读 Cookie `whs_csrf`）；仅用 Bearer 的 API 客户端不做 CSRF 校验；登录 / 注册 / 找回密码 / 发码 / `suggest_username` 等无会话接口豁免；前端 `main.js` 的 fetch 拦截器会自动附加。
   - 前端不再把 token 存 `localStorage`（XSS 无法窃取可长期复用的凭据）。
   - 表中「鉴权」列含义：**公开**：无需登录；**可选**：已登录则识别身份；**登录**：必须有效会话；**本人/更高权限**：仅本人或权限严格高于目标的管理员；**≥3**：admin/owner；**页权限**：需 permission ≥ 该页 `min_permission`（2/3/4）。
-- 权限等级：`0=guest / 1=user / 2=player / 3=admin / 4=owner`；管理员只能操作权限**严格低于**自己的用户（C-2/M-14）。
-- 登录失败按 IP + 账号限流（5 次/15 分钟窗口），用户不存在与密码错误统一返回 `401 invalid_credentials`（防账号枚举）；不再因连续失败写库锁定账号。
+- 权限等级：`0=guest / 1=user / 2=player / 3=admin / 4=owner`；封禁 / 资料等管理操作只允许操作权限**严格低于**自己的用户（C-2/M-14）；修改用户权限是例外：允许操作同级或下级，但不能改自己、不能操作更高权限者，且新值不能高于自己。
+- 登录按 IP（10 次/分钟）与账号标识（10 次/15 分钟）限流；已存在账号的密码 / 验证码失败在 15 分钟窗口内累计 5 次后返回 429 `login_rate_limited`（不写库锁定账号）。用户不存在与密码错误统一返回 401 `invalid_credentials`（防账号枚举）。
 - 登录安全：密码验证通过后按历史成功 IP 与离线 GeoIP 做风险判定；新国家 / 不可能旅行触发邮箱验证码挑战（428 `login_ip_challenge`），同国新城市放行并提醒，已知 IP / 同网段不打扰。登录事件、已知 IP、会话与 challenge 写入 `security_data.db`；`X-Real-IP` 只在来源属于 `security.trusted_proxies` 时采信。详细设计见 [docs/security-ip-report.md](docs/security-ip-report.md)。
 - 错误响应统一为结构化 + 双语：
 
@@ -550,8 +579,8 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 
   常见 HTTP 状态：400 参数错误 / 401 未登录 / 403 权限不足（含 `account_banned`、`account_locked`、`csrf_invalid`）/ 404 不存在 / 409 冲突 / 413 文件过大或配额已满 / 429 频率限制 / 502 邮件发送失败。
 - 全局兜底同样使用上述结构：参数校验失败（422）→ `invalid_parameter`；框架层 404 / 405 → `not_found` / `method_not_allowed`（其他 HTTP 异常 → `http_error`）；未捕获异常（500）→ `internal_error`。
-- 请求体大小在接收层限制（JSON 2MiB、上传按类型 3–52MiB），超过返回 413 `payload_too_large`；`/docs`、`/redoc`、`/openapi.json` 生产默认关闭（`WHS_ENABLE_DOCS=1` 才开启）。
-- 分页接口参数：`page`、`page_size`（≤100）；缺省为 1 / 10，0 或负数按 1 处理；`GET /api/feedback` 的 `page_size` 上限为 50。
+- 请求体大小在接收层限制（JSON 默认 2MiB，`/api/map/transit*` 为 17MiB，上传按类型 3–52MiB），超过返回 413 `payload_too_large`；`/docs`、`/redoc`、`/openapi.json` 生产默认关闭（`WHS_ENABLE_DOCS=1` 才开启）。
+- 分页接口参数：`page`、`page_size`（≤100）；缺省为 1 / 10（`GET /api/admin/exam/verifications` 的 `page_size` 默认 20），0 或负数按 1 处理；`GET /api/feedback` 的 `page_size` 上限为 50。
 
 ### 6.2 站点（2 条）
 
@@ -589,10 +618,10 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 | POST | `/api/user/password_reset_verify` | 公开 | 找回密码第一步：校验邮箱验证码 |
 | POST | `/api/user/password_reset` | 公开 | 找回密码第二步：设置新密码（重置后解锁并吊销所有会话） |
 | POST | `/api/user/{uid}/password_verify` | 本人/权限严格更高 | 修改密码第一步：校验验证码 + 旧密码 |
-| POST | `/api/user/{uid}/password` | 本人/权限严格更高 | 修改密码（成功后吊销所有会话并清除 Cookie） |
+| POST | `/api/user/{uid}/password` | 本人/权限严格更高 | 修改密码（成功后吊销该用户所有会话；本人操作时同时清除当前浏览器 Cookie） |
 | POST | `/api/user/{uid}/cancel` | 仅本人 | 注销账号（验证码 + 旧密码；删除头像、上传文件与账号数据） |
 | POST | `/api/user/{uid}/ban` | ≥3 且权限严格高于目标 | 封禁 / 解封；封禁时移出全部游戏白名单并吊销会话 |
-| POST | `/api/user/{uid}/permission` | ≥3 且不低于目标、新值≤自己 | 修改用户权限（0–4） |
+| POST | `/api/user/{uid}/permission` | ≥3 且目标权限≤自己、新值≤自己；不可修改自己 | 修改用户权限（0–4） |
 | GET | `/api/admin/users` | ≥3 | 用户列表（分页；`q` 搜索用户名 / 昵称 / 邮箱 / UID） |
 | GET | `/api/user/{uid}/followers` | 公开 | 粉丝列表 |
 | GET | `/api/user/{uid}/followings` | 公开 | 关注列表 |
@@ -607,17 +636,17 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |------|------|------|------|
-| POST | `/api/user/{uid}/avatar` | 本人/≥3 | 上传头像（multipart，jpg/png/webp/ico，≤2MB） |
+| POST | `/api/user/{uid}/avatar` | 本人/权限严格更高 | 上传头像（multipart，jpg/png/webp/ico，≤2MB；服务端校验真实格式并统一转存 JPEG） |
 | GET | `/api/user/{uid}/avatar` | 公开 | 读取头像文件 |
 
 ### 6.6 消息（8 条）
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |------|------|------|------|
-| GET | `/api/message/system` | 可选 | 系统消息列表（未登录时 `is_read` 为 null） |
-| GET | `/api/message/unread_count` | 登录 | 未读消息数量（系统 + 定向） |
+| GET | `/api/message/system` | 可选 | 系统消息列表（最新 50 条；未登录时 `is_read` 为 null） |
+| GET | `/api/message/unread_count` | 登录 | 未读消息数量（最新系统消息与最新定向消息各 50 条内） |
 | POST | `/api/message/{message_id}/read` | 登录 | 标记消息已读（幂等）；**仅系统消息或定向给本人的消息**，其它返回 404 |
-| POST | `/api/message/read_all` | 登录 | 把本人全部消息（系统 + 定向）标为已读（幂等，用于「全部已读」） |
+| POST | `/api/message/read_all` | 登录 | 把本人最新 50 条系统消息与最新 50 条定向消息标为已读（幂等，用于「全部已读」；更早消息不受影响） |
 | POST | `/api/admin/messages` | ≥3 | 发布系统消息 `{title:{zh,en}, content:{zh,en}}`（也兼容旧版字符串，按中文处理） |
 | PUT | `/api/admin/messages/{message_id}` | ≥3 且作者本人 | 编辑系统消息（同一双语结构；全员重新未读） |
 | DELETE | `/api/admin/messages/{message_id}` | ≥3 且作者本人 | 删除系统消息 |
@@ -636,14 +665,14 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 | POST | `/api/exam/answer` | 登录 | 提交单题答案（每题一次；只返回 `{success, saved}`，不返回对错 / 得分；复核未通过或已交卷 403） |
 | POST | `/api/exam/upload` | 登录（可作答 + 复核通过） | 上传答题附件（**填空题 / 主观题**在试卷中开启 `allow_upload` 时可用；每题 ≤5 个；jpg/png/webp/gif，≤20MB；计入配额） |
 | GET | `/api/exam/attachment/{filename}` | 登录且本人/≥3 | 读取答题附件 |
-| DELETE | `/api/exam/attachment/{filename}` | 登录且本人/≥3 | 删除答题附件（同步清理上传台账） |
+| DELETE | `/api/exam/attachment/{filename}` | 本人（仅可作答时）/ ≥3 | 删除答题附件（同步清理上传台账；交卷后本人不可删，管理员不受限） |
 | GET | `/api/exam/profile` | 登录 | 考试档案（玩家名 / 正版状态 / 次数 / 是否通过 / `verify_status` / `verify_note` / `submitted`） |
 | POST | `/api/exam/profile` | 登录 | 保存玩家名与正版状态；**正版走 Mojang 存在性校验，离线进入管理员复核（pending）**；待复核 / 被拒绝时不能答题；考试结束后 403 `exam_profile_locked` |
 | POST | `/api/exam/reset` | 登录（可作答时） | 清空本人答题记录与附件（不消耗次数；不清重审标记） |
 | POST | `/api/exam/finish` | 登录（可作答时） | 交卷：汇总分数、次数 +1、及格处理（需复核已通过） |
 | POST | `/api/exam/review` | 登录 | 申请人工重审（每答卷周期一次，原子防连点；通知全部管理员） |
 | GET | `/api/exam/get_ip` | 登录且已通过 | 返回游戏服务器地址 `{ip: "host:port"}`，未通过 403 |
-| POST | `/api/exam/submit` | 登录 | 只读汇总当前分数（保留接口，前端未使用） |
+| POST | `/api/exam/submit` | 登录 | 只读汇总；未交卷且未通过时不返回 `obtained_score`（保留接口，前端未使用） |
 
 **试卷资源**
 
@@ -658,13 +687,13 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |------|------|------|------|
-| GET | `/api/admin/exam/candidates` | ≥3 | 考生列表（分页，含次数 / 是否通过 / 已答题数；`q` 搜索用户名 / 玩家名 / UID） |
-| GET | `/api/admin/exam/verifications` | ≥3 | **账号复核列表**（pending / rejected，分页；含玩家名 / 正版 / 提交时间） |
+| GET | `/api/admin/exam/candidates` | ≥3 | 已有至少一条答题记录的考生列表（分页，含次数 / 是否通过 / 已答题数；`q` 搜索用户名 / 玩家名 / UID） |
+| GET | `/api/admin/exam/verifications` | ≥3 | **账号复核列表**（pending / rejected，分页；含玩家名 / 正版 / 提交时间；`submitted_at` 取台账 `updated_at`，复核后可能刷新） |
 | POST | `/api/admin/exam/verifications/{uid}` | ≥3 | **通过 / 拒绝账号复核** `{action: "approve"\|"reject", note?}`；结果通知考生（消息 + 邮件） |
 | GET | `/api/admin/exam/config` | ≥3 | 读取完整试卷配置（含标准答案） |
 | PUT | `/api/admin/exam/config` | ≥3 | 保存试卷（校验后覆盖写入 `data/exam.yml`，即时生效） |
 | GET | `/api/admin/exam/answers/{uid}` | ≥3 | 查看某考生答题卡（含题目、答案、得分） |
-| POST | `/api/admin/exam/score` | ≥3 | 主观题人工改分（**仅 `type=subjective` 且已作答**；范围 `0 ~ 总分-其它题已得分`，客观题返回 403 `exam_objective_locked`、未作答返回 400 `exam_answer_required`；达标未通过时触发及格处理，**跌破及格线时撤销 passed / permission 2→1 / 移出白名单**） |
+| POST | `/api/admin/exam/score` | ≥3 | 主观题人工改分（**仅 `type=subjective` 且已作答**；范围 `0 ~ 总分-其它题已得分`，客观题返回 403 `exam_objective_locked`；无答题记录返回 404 `exam_answers_not_found`，有记录但文字答案与附件均为空返回 400 `exam_answer_required`；达标未通过时触发及格处理，**跌破及格线时撤销 passed / permission 2→1 / 移出白名单**） |
 | DELETE | `/api/admin/exam/answers/{uid}` | ≥3 | 删除某考生答卷（重置答题与通过状态，撤销授权并清理附件） |
 
 ### 6.8 服务器（3 条）
@@ -672,14 +701,14 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 | 方法 | 路径 | 鉴权 | 说明 |
 |------|------|------|------|
 | GET | `/api/server/status` | 公开 | 实时状态（在线人数 / TPS / MSPT / 上限；缓存 5 分钟，数据来自 MCDR 插件） |
-| GET | `/api/server/is_online` | 公开 | 指定玩家是否在线（前端暂未使用） |
+| GET | `/api/server/is_online` | 公开 | 指定玩家是否在线 `?player=`（前端暂未使用；结果按玩家缓存 10 秒） |
 | GET | `/api/server/whitelist` | 公开 | 白名单玩家列表（前端预留成员墙） |
 
 ### 6.9 搜索（1 条）
 
 | 方法 | 路径 | 鉴权 | 说明 |
 |------|------|------|------|
-| GET | `/api/search` | 公开 | 全站搜索 `?q=&lang=`：`{wiki: [...], users: [...], feedback: [...]}`（各 20 条） |
+| GET | `/api/search` | 公开/可选 | 全站搜索 `?q=&lang=`：`{query, lang, wiki, users, feedback}`（各 20 条）；未登录时 `users` 恒为空，登录后才返回用户结果 |
 
 ### 6.10 反馈（7 条）
 
@@ -704,12 +733,12 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 | GET | `/api/wiki/page/{slug}/history` | 公开 | 页面某语言的修订时间线 |
 | GET | `/api/wiki/revision/{rev_id}` | 公开 | 读取单条修订快照（标题 + Markdown 正文） |
 | POST | `/api/wiki/revision/{rev_id}/restore` | 登录 + 页权限 | 回滚到指定修订（生成新修订） |
-| PUT | `/api/wiki/page/{slug}/permission` | ≥3 且 permission≥页权限 | 调整页面最小编辑权限（2/3/4） |
+| PUT | `/api/wiki/page/{slug}/permission` | ≥3 且不低于页面当前 `min_permission`，新值≤自己 | 调整页面最小编辑权限（2/3/4） |
 | GET | `/api/wiki/page/{slug}` | 公开 | 读取页面（无此页时返回重定向目标 `{page: null, redirect}` 或 404） |
-| POST | `/api/wiki/page` | 登录 + 页权限 | 创建页面 `{slug, content, lang, min_permission?, disambig?}`（`disambig` 仅 ≥3 生效） |
+| POST | `/api/wiki/page` | 登录 + 页权限 | 创建页面 `{slug, content, lang, min_permission?, disambig?}`（`min_permission` 仅 ≥3 可指定且 ≤ 自己，普通成员固定为 2；`disambig` 仅 ≥3 生效） |
 | PUT | `/api/wiki/page/{slug}` | 登录 + 页权限 | 更新页面 `{content, lang, base_rev, summary?, disambig?}`；`base_rev` **必填整数**，缺失 / 过期 / 冲突 409 |
 | POST | `/api/wiki/page/{slug}/rename` | 登录 + 页权限 | **改名 / 迁移路径** `{new_slug, lang?}`：保留全部修订与页权限、旧路径自动重定向；冲突 409 |
-| DELETE | `/api/wiki/page/{slug}` | ≥3 或页面创建者（且满足页权限） | 删除页面及全部修订（存在子页时 409） |
+| DELETE | `/api/wiki/page/{slug}` | ≥3 或页面创建者，且均须满足页权限 | 删除页面及全部修订（存在子页时 409；`min_permission=4` 的页面 admin 也不能删除） |
 | GET | `/api/wiki/redirects` | ≥3 | 重定向列表 |
 | POST | `/api/wiki/redirects` | ≥3 | 创建 / 覆盖重定向 `{from_slug, to_slug}` |
 | DELETE | `/api/wiki/redirects/{from_slug}` | ≥3 | 删除重定向 |
@@ -771,7 +800,7 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 - 数据源是游戏内 signup 插件的 `project.json`，经 `mcdr2web` 的 `project_*` WS 指令读写；后端不另存工程库。
 - 工程名 1–32 字符（去首尾空白、禁止控制字符）；`player` 必须是当前用户的主账号或小号。
 - 认领去重：网页按「用户」判断（主账号或任一小号已在认领者中即隐藏按钮并拒绝请求），工程数据仍按 MC 名记录；游戏内插件仍只按 MC 名判定。
-- 错误码：`project_not_found`（404）/ `project_exists`（409）/ `project_name_invalid`、`project_player_invalid`、`project_already_claimed`、`project_not_claimed`、`project_completed`（400）/ `project_permission_denied`（403）/ `project_name_too_large`、`project_description_too_large`、`project_remark_too_large`（413）/ `project_unavailable`（503）。
+- 错误码：`project_not_found`（404）/ `project_exists`（409）/ `project_name_invalid`、`project_player_invalid`、`project_already_claimed`、`project_not_claimed`、`project_completed`、`no_main_account`（400）/ `project_permission_denied`（403）/ `project_name_too_large`、`project_description_too_large`、`project_remark_too_large`（413）/ `project_unavailable`（503）；`description` / `remark` 非字符串返回 422 `invalid_parameter`。
 - MCDR 离线：读接口回退缓存并返回 `online:false`，写接口返回 `project_unavailable`。
 
 ### 6.16 AI 助手（4 条）
@@ -787,6 +816,7 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 - 浏览器不直连 GamesAI；后端保持 `sessions: "all"`，只按所选游戏名查询，过滤后再返回前端。
 - 前端每次打开 AI 悬浮窗 / AI 页都会加载当前账号的会话：默认显示最近 3 轮，滚动到顶部可「加载更多」，左侧抽屉列出全部轮次（预览截断），切换账号时自动刷新。
 - 工具调用只返回名称与参数，不返回执行结果；hub 错误文本由后端映射成官网错误码，**未知错误只返回固定文案**（原始错误仅进服务端日志）。
+- 同一 uid 同时仅允许 1 条活跃 SSE 流（超出返回 429 `ai_busy`）；`content` 不超过 32KiB（超出返回 413 `ai_content_too_long`），`chat_id` 须匹配 `^[A-Za-z0-9_-]{8,64}$`。
 - SSE 单轮上限：最长 10 分钟、累计文本 4 MiB；超限发 `error` + `done` 并通知 hub 取消；事件队列有界（256）。
 - 响应头带 `Cache-Control: private, no-store` 与 `Vary: Authorization`。
 - 站点按用户网站等级发送权限、不在站点侧封顶；工具实际上限由 hub 的 `peer_access.whs_webpage.permission` 决定（部署示例为 2）。
@@ -812,7 +842,7 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 后端在 FastAPI 生命周期内启动一个独立 WS 命令服务，只监听 `127.0.0.1:<data/config.json 的 ws_port>`（默认 8765）。**必须配置共享 token**：
 
 - 连接建立后客户端第一条消息必须是 `{"type": "hello", "token": "<ws_token>"}`，服务端回 `{"type": "hello_ack", "ok": true}` 后才开始正常收发；
-- `ws_token` 为空时后端**不启动** WS 服务（fail-closed），MCDR 侧会看到连接被拒绝；鉴权失败以关闭码 `4401` 断开；
+- `ws_token` 为空时后端**不启动** WS 服务（fail-closed），MCDR 侧会看到连接被拒绝；握手首帧超时 10 秒，首帧不是合法 JSON 时以关闭码 `4400` 断开，鉴权失败以关闭码 `4401` 断开；
 - 服务端只接受**不带 `Origin` 头**的客户端（MCDR 插件），浏览器页面无法连入；
 - 后端主动请求只发给一个客户端，并且**只接受该连接返回的响应**（其它连接无法冒充）；
 - `ws_token` 需要同时写入 `data/config.json` 的 `ws_token` 与 `config/mcdr2web/mcdr2web.json` 的 `ws_token`，两者不一致会连接失败。
@@ -840,7 +870,7 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 |------|---------|------|
 | MCDR → 后端 | `ping` | 连通性检查，返回 `"pong"` |
 | MCDR → 后端 | `report_tps` | 周期上报 `{tps, mspt, healthy, max?}`（默认 300s 一次，RCON `tick query` + `list`） |
-| 后端 → MCDR | `ping` | 同上 |
+| 后端 → MCDR | `ping` | 同上（协议支持；当前后端业务代码未调用） |
 | 后端 → MCDR | `get_player_list` | 在线玩家名单（`bot_` 前缀视为假人，不计入官网在线人数） |
 | 后端 → MCDR | `is_online` | `{player}` → 是否在线（大小写不敏感；前端暂未使用） |
 | 后端 → MCDR | `get_whitelist` | 白名单玩家名单 |
@@ -887,13 +917,13 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 | `data/database/exam_data.db` | `exam_answers` + `exam_profiles` |
 | `data/database/wiki.db` | `pages` + `revisions` + `redirects` + `wiki_fts`（FTS5 虚表） |
 | `data/database/feedback.db` | `feedback` + `feedback_comments` |
-| `data/database/upload_data.db` | `uploads`（上传台账：头像 / 考试附件 / 维基 / Markdown） |
+| `data/database/upload_data.db` | `uploads`（上传台账：头像 / 考试附件 / 试卷附图 / 试卷说明文档 / 维基媒体 / 维基导入图片 / Markdown） |
 | `data/database/security_data.db` | `login_events` + `user_ip_history` + `user_sessions` + `login_challenges`（登录安全审计；原始 IP 不返回前端） |
 
 - 路径统一锚定到 `data/database/`（与启动时的工作目录无关）。
-- 每个库一个进程级连接；`check_same_thread=False` + 连接级 `RLock` 串行化访问，`cached_statements=0`。
+- 每个数据库实例一个进程级连接（7 个库文件、8 个实例）；`check_same_thread=False` + 连接级 `RLock` 串行化访问，`cached_statements=0`。
 - 启动时自动建表 / 补列迁移（`PRAGMA table_info` + `ALTER TABLE ADD COLUMN`）；wiki 有旧库结构迁移逻辑。
-- **没有外键、没有跨语句事务**：多步业务由多次提交组成，级联（如删页删修订）由应用层手写 SQL 完成。
+- **没有外键**；大多数写操作逐句提交、没有显式跨语句事务，维基页面 / 修订 / 重定向的写入则在 `BEGIN IMMEDIATE` 事务内完成（`wiki_database._write_transaction`）；级联（如删页删修订）由应用层手写 SQL 完成。
 - `users` 与 `user_info` 是**两条独立连接打开同一个文件**；并发写入依赖 SQLite 文件锁（未设置 `busy_timeout`）。
 - 离线 GeoIP 使用 [DB-IP Lite](https://db-ip.com/)（CC BY 4.0），说明与更新方式见 [docs/geoip-attribution.md](docs/geoip-attribution.md)；mmdb 文件不入版本库。
 
@@ -907,11 +937,12 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 | `email` | TEXT NOT NULL UNIQUE | 唯一邮箱 |
 | `username` | TEXT NOT NULL UNIQUE | 唯一用户名 |
 | `fullname` | TEXT | 昵称（可空） |
-| `password` | TEXT NOT NULL | `salt$hash`（前端 SHA-256 后加盐） |
+| `password` | TEXT NOT NULL | `scrypt$N$r$p$salt$hash`（scrypt 存储前端 SHA-256 哈希；兼容旧 `salt$hash` 并在登录成功后透明升级） |
 | `avatar` | TEXT | 头像文件名（可空） |
 | `permission` | INTEGER NOT NULL DEFAULT 1 | 0–4 |
 | `locked` | INTEGER NOT NULL DEFAULT 0 | 是否锁定 |
 | `banned` | INTEGER NOT NULL DEFAULT 0 | 是否封禁 |
+| `token_version` | INTEGER NOT NULL DEFAULT 0 | 会话版本；改密 / 重置 / 登出 / 封禁时递增，旧令牌立即失效 |
 
 **`user_info`**（与 `users` 1:1）
 
@@ -925,6 +956,15 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 | `profile` | Markdown 简介 |
 | `alt_accounts` | 小号列表（JSON） |
 | `premium_flags` | 各游戏账号正版标记（JSON） |
+
+**`alt_creations`**（小号年度额度台账）
+
+| 列 | 说明 |
+|----|------|
+| `id` | 主键 |
+| `uid` | 用户 uid |
+| `name` | 小号名 |
+| `created_at` | 创建时间（ISO 本地时间；自然年额度按此统计，删除小号不退还） |
 
 **`messages`**
 
@@ -1021,7 +1061,7 @@ npm run preview                # 预览生产构建（--host 0.0.0.0 --port 5173
 |----|------|
 | `id` | 主键 |
 | `from_slug` | 旧路径（唯一，不能是现有页面） |
-| `to_slug` | 目标路径（可链式，解析最多 8 步） |
+| `to_slug` | 目标路径（可链式；解析最多查询 8 次 / 实际最多跟随 7 跳，超过按未解析处理） |
 | `created_at` | 时间 |
 
 **`wiki_fts`（FTS5）**
@@ -1032,7 +1072,7 @@ CREATE VIRTUAL TABLE wiki_fts USING fts5(
 );
 ```
 
-- 没有 SQL 触发器，文章写入后由应用层**全量重建**该索引；查询 <3 字符时直接走 `LIKE` 兜底；FTS 出错时同样回退 `LIKE`。
+- 没有 SQL 触发器；新建 / 编辑 / 删除 / 改名 / 消歧义重建后由应用层**全量重建**该索引。当前修订回滚（`restore_revision`）不会立即触发重建，搜索索引要等后续触发重建的写入或重启后才更新（见 §13）；查询 <3 字符时直接走 `LIKE` 兜底，FTS 出错时同样回退 `LIKE`。
 - 标题加权排序使用 BM25（中英文分别对对应语言的标题 / 正文列加权）。
 
 ---
@@ -1048,9 +1088,10 @@ CREATE VIRTUAL TABLE wiki_fts USING fts5(
 | 维基媒体 | `data/wiki_upload/` | 图片 5MB / 视频 50MB / 音频 20MB | png/jpg/jpeg/webp/gif、mp4/webm/mov、mp3/wav/ogg/m4a/aac/flac |
 | Markdown 编辑器媒体 | `data/markdown_upload/` | 图片 5MB / 视频 50MB / 音频 20MB | 与维基媒体相同（共用 `backend/api/media_upload.py` 的白名单与大小限制；上传需 **permission ≥ 1**） |
 
-- 头像 / 考试附件 / 试卷附图按真实字节识别格式并重编码（Pillow 13，失败返回 400）；Wiki / Markdown 媒体仍按扩展名白名单校验。文件名为随机 uuid，读取响应统一带 `X-Content-Type-Options: nosniff` 与内联 `Content-Disposition`。
+- 头像 / 考试附件 / 试卷附图按真实字节识别格式、限制像素并重编码为 JPEG（Pillow 13，失败返回 400）；Wiki / Markdown 媒体仍按扩展名白名单校验。文件名使用随机 UUID（头像 `<uuid>.jpg`、答题附件 `u<uid>_q<qid>_<uuid>.jpg`、试卷附图 `cfg_<uuid>.jpg`、说明文档 `cfg_doc_<uuid>.docx`、维基 / Markdown 媒体 `<uuid>.<ext>`）。
+- 读取响应统一由全局中间件带 `X-Content-Type-Options: nosniff`；Wiki / Markdown 媒体另带内联 `Content-Disposition`（头像与考试类读取直接返回 `FileResponse`，不设置该头）。
 - **上传配额**（M-9）：每个用户总计 **10GiB**、每个自然月 **1GiB**，`permission=4`（owner）不受限；超限分别返回 `upload_quota_exceeded`(413) / `upload_monthly_quota_exceeded`(429)。
-- **上传台账**：所有上传（头像 / 考试附件与附图 / 维基 / Markdown）都会登记到 `data/database/upload_data.db` 的 `uploads` 表；用户可在「设置 → 我的上传」查看并删除自己上传过的文件（删除后释放配额；删除头像会同时清空头像字段）。功能上线前的历史文件会按可确定的归属（头像、考试附件的文件名）在启动时自动补登记，维基 / Markdown 的历史文件因没有归属信息无法补登记。
+- **上传台账**：所有上传（头像 / 考试附件 / 试卷附图 / 试卷说明文档 / 维基媒体 / 维基导入图片 / Markdown）都会登记到 `data/database/upload_data.db` 的 `uploads` 表；用户可在「设置 → 我的上传」查看并删除自己上传过的文件（删除后释放配额；删除头像会同时清空头像字段）。功能上线前的历史文件会按可确定的归属（头像、考试附件的文件名）在启动时自动补登记，维基 / Markdown 的历史文件因没有归属信息无法补登记。
 - 维基文档导入（`.docx` / `.xlsx`）不会写进上表目录，只有 Word 里内嵌的图片会落到 `data/wiki_upload/`，正文里替换成 `/api/wiki/upload/<uuid>.<ext>`（这些图片同样登记到台账）。
 - 以上目录均被 `.gitignore` 忽略，部署与备份时需单独处理。
 
@@ -1122,10 +1163,10 @@ server {
 }
 ```
 
-- 安全响应头（`X-Content-Type-Options: nosniff`、`Referrer-Policy`、`X-Frame-Options`、`Permissions-Policy`、CSP Report-Only）由后端中间件统一下发；如需更严格的 CSP，可在 nginx 追加并先观察 `Content-Security-Policy-Report-Only` 报告。
+- 安全响应头（`X-Content-Type-Options: nosniff`、`Referrer-Policy`、`X-Frame-Options`、`Permissions-Policy`、`Cross-Origin-Opener-Policy`、CSP Report-Only）由后端中间件下发给经由 FastAPI 的常规响应（`/api/*` 与 `GET /`）。由 nginx 直接托管的 `whs/dist` 页面与静态资源不经过后端，如需同等响应头请在 nginx 的 `/` 位置用 `add_header` 配置；更严格的 CSP 可先观察 `Content-Security-Policy-Report-Only` 报告。
 - 前后端必须**同源**部署（后端没有 CORS 中间件）；上述 nginx 方案即满足。
 - MCDR 插件的 WS 是环回地址，不需要也不应该代理到公网。
-- 若用 `npm run preview` 代替 nginx，注意它默认监听 `0.0.0.0:5173`（局域网可见），且没有 HTTPS/安全头，不要把 preview 直接暴露到公网。
+- `npm run preview` 仅用于本地手动预览构建产物，不是生产部署方式：它默认监听 `0.0.0.0:5173`（局域网可见），且没有 HTTPS / 安全头；生产环境由 nginx 直接托管 `whs/dist` 并反代 `/api`，不要把 preview 暴露到公网或用来替代生产 nginx。
 - 反向代理必须转发 `X-Forwarded-Proto`，否则 `auth.cookie_secure = "auto"` 会把 Cookie 判为非 Secure；也可以直接把 `auth.cookie_secure` 设为 `true`。
 - 维基与全站 Markdown 编辑器支持视频上传（单个上限 50MB），请确认 nginx `client_max_body_size` 足够（建议 ≥55m）；否则上传会先被 nginx 以 413 拦截，后端无日志。
 
@@ -1134,7 +1175,7 @@ server {
 | 端口 | 服务 | 监听地址 |
 |------|------|----------|
 | 7777 | 后端 HTTP API | `127.0.0.1`（经反代对外） |
-| 5173 | 前端开发 / 预览服务器 | dev 默认 localhost；preview 为 `0.0.0.0` |
+| 5173 | 前端开发 / 本地预览服务器（非生产进程） | dev 默认 localhost；手动 `npm run preview` 为 `0.0.0.0`；`manage.py --prod` 不启动 |
 | 8765 | 后端 ↔ MCDR 的 WS | `127.0.0.1`（由 `ws_port` 配置） |
 | 8100 | BlueMap 网页端（启用在线地图时） | `127.0.0.1`（由 nginx 反代 `/map3d/`） |
 
@@ -1144,7 +1185,7 @@ server {
 
 ### `manage.py`（统一启动管理器）
 
-- dev 模式同时托管前端与后端两个子进程，实时转发两路日志到终端并写入 `logs/`；prod 模式只启动后端并构建 `whs/dist`，静态文件由 nginx 托管；停止时先前端后后端，超时强杀进程树。
+- dev 模式同时托管前端（Vite dev）与后端两个子进程，实时转发两路日志到终端并写入 `logs/`；prod 模式先构建 `whs/dist`、再只启动后端（不启动 Vite / preview），静态文件由 nginx 直接托管；停止时开发模式先前端后后端，超时强杀进程树。
 - `--dev` / `--prod` 选择运行模式；不带参数时交互询问。
 - 需要 `backend/venv` 与 `whs/node_modules` 已存在（缺失会在启动前检查并提示）。
 
@@ -1152,20 +1193,20 @@ server {
 
 直接连接 `data/database/basic_user_data.db` 修改任意用户的 `permission`，**绕过 API 权限校验**，且使用相对路径（必须在项目根目录运行）。仅供运维应急。
 
-### `unlock_user.py`（尚未入库）
+### `unlock_user.py`
 
-离线解锁账号：使用后端同一套数据库对象清除 `locked` 标记。注意它不会清理后端进程内的失败计数，解锁后再次输错可能立刻重新锁定；带内存清理的正式接口是 `POST /api/user/{uid}/unlock`。
+离线解锁账号：直接读写 `data/database/basic_user_data.db` 清除 `locked` 标记。注意它不会清理后端进程内的失败计数，解锁后再次输错可能立刻再次触发登录限流；带内存清理的正式接口是 `POST /api/user/{uid}/unlock`。
 
 ### `pseudo_mcdr/`（未入库，WS 测试替身）
 
 无需真实 MCDR 即可验证 WS 通路与服务器状态接口：
 
 ```bash
-python pseudo_mcdr/pseudo_mcdr.py --selftest     # 连接 WS 并调用 HTTP 接口做端到端自检
+python pseudo_mcdr/pseudo_mcdr.py --selftest --http-base http://127.0.0.1:7777     # 连接 WS 并调用 HTTP 接口做端到端自检
 python pseudo_mcdr/pseudo_mcdr.py                # 交互模式
 ```
 
-参数：`--host`（默认 127.0.0.1）、`--port`（默认 8765，需与 `ws_port` 一致）、`--tps-interval`（默认 60，0 关闭）、`--selftest`、`--http-base`（需与后端端口一致，当前为 `http://127.0.0.1:7777`）。交互命令：`ping / players / wl / online / add / remove / report / status / quit`。
+参数：`--host`（默认 127.0.0.1）、`--port`（默认 8765，需与 `ws_port` 一致）、`--tps-interval`（默认 60，0 关闭）、`--selftest`、`--http-base`（默认 `http://127.0.0.1:8000`；与当前后端 7777 配套时需显式传 `http://127.0.0.1:7777`）。交互命令：`ping / players / wl / online / add / remove / report / status / quit`。
 
 ### `SMTP/`（未入库，本地收信调试服务）
 
@@ -1179,23 +1220,24 @@ python SMTP/mail_server.py
 
 ## 13. 已知限制与注意事项
 
-- **单进程假设**：验证码、发送冷却、登录/注册限流、AI 每分钟限流、TPS / 服务器状态缓存、上传配额统计都在进程内存中；多 worker 部署会出现行为不一致（限流按进程各算一份）。
+- **单进程假设**：验证码、发送冷却、登录/注册限流、AI 每分钟限流、TPS / 服务器状态缓存都在进程内存中；上传配额用量从 `upload_data.db` 台账实时统计，但“查配额 + 落盘 + 登记”的互斥锁在进程内。多 worker 部署会出现限流各算一份、上传配额可能并发超卖等问题，必须使用单 worker。
 - **会话**：浏览器使用 HttpOnly 会话 Cookie（24 小时绝对有效期）+ 双提交 CSRF；`POST /api/user/logout`、改密、重置密码、封禁都会递增 `token_version`，旧令牌立即失效。脚本 / API 客户端仍可用 `Authorization: Bearer`。
 - **密钥**：`token_secret` 缺失或短于 32 字符时后端**拒绝启动**；不再有代码内兜底默认值。
 - **验证码**：存于内存（重启丢失）、5 分钟有效，并会打印到后端 stdout（排障用，日志需自行保护）；注册验证码连续错误 5 次会锁定该邮箱 1 小时；注册凭证（ticket）只在内存保存 10 分钟；`register/email` 另按 IP 限流并要求 hCaptcha；重置密码流程没有尝试次数上限。
 - **注册三步**：第一步不写数据库，第二步创建账号、第三步完善资料分别写库；若用户中途放弃，账号已创建但资料为空，可登录后在设置中补齐。
-- **上传校验**：仅校验声明的类型 / 扩展名与大小，不校验文件真实内容；读取响应已带 `X-Content-Type-Options: nosniff` 与内联 `Content-Disposition`。
+- **上传校验**：头像 / 答题附件 / 试卷附图会按真实字节识别格式、限制像素并重编码为 JPEG；维基 / Markdown 媒体按扩展名白名单与大小校验，不检查真实内容；试卷说明文档仅按声明的 docx MIME 与大小接收。上传文件读取等正常响应由后端中间件带 `X-Content-Type-Options: nosniff`；内联 `Content-Disposition` 仅 Wiki / Markdown 媒体读取设置。
 - **无 CORS 中间件**：前端与 API 必须同源（开发用 Vite 代理，生产用反向代理）。
-- **数据库**：无外键、无跨语句事务；部分业务（注册、注销、关注）中途失败可能留下部分写入。
-- **考试接口**：`/api/exam/answer` 不再返回对错与得分（只回「已保存」），每题只能提交一次；交卷后禁止再写；`can_answer` 在校验层强制；管理员改分 / 重置导致未达标时会撤销 `passed`、把仅等于 2 的权限降回 1 并移除白名单；主账号玩家名必须通过复核（正版走 Mojang 存在性校验，离线进入管理员复核）后才能继续考试与加白。
+- **数据库**：无外键；维基写操作使用 `BEGIN IMMEDIATE` 事务，其他多数写操作逐句提交，部分业务（注册、注销、关注）中途失败可能留下部分写入。
+- **考试接口**：`/api/exam/answer` 不再返回对错与得分（只回「已保存」），每题只能提交一次；交卷后禁止再写；`can_answer` 在校验层强制；管理员改分或删除答卷导致未达标时会撤销 `passed`、把仅等于 2 的权限降回 1 并移除白名单；主账号玩家名必须通过复核（正版走 Mojang 存在性校验，离线进入管理员复核）后才能继续考试与加白。
 - **小号**：每个自然年最多新建 2 个（每年 1 月 1 日 00:00 本地时间刷新，删除不退还额度）；正版小号需 Mojang 存在性校验，离线小号不校验。
 - **上传台账**：新上传都会登记到 `data/database/upload_data.db` 的 `uploads` 表；功能上线前的历史文件只有头像与考试附件能按归属补登记，维基 / Markdown 历史文件无法追溯；配额检查、落盘与登记在同一进程锁临界区内完成；多 worker 部署仍需台账预扣。
 - **AI**：`/api/ai/chat` 每 uid 每分钟最多 3 次（permission=4 不限），限流为进程内内存态；单轮最长 10 分钟、累计文本上限 4 MiB；SSE 事件队列有界。站点按用户网站等级发送权限，工具实际上限由 hub 的 `peer_access.whs_webpage.permission` 决定（部署示例为 2）。
 - **WS（后端 ↔ MCDR）**：必须同时配置 `data/config.json` 的 `ws_token` 与 `config/mcdr2web/mcdr2web.json` 的 `ws_token`；后端未配置时 WS 服务不启动；带 `Origin` 头的连接会被拒绝。
-- **安全响应头**：后端统一下发 `nosniff`、`Referrer-Policy`、`X-Frame-Options`、`Permissions-Policy` 与 **CSP（Report-Only）**；观察无违规后可切换为强制模式。
+- **安全响应头**：后端为经由 FastAPI 的常规响应统一下发 `nosniff`、`Referrer-Policy`、`X-Frame-Options`、`Permissions-Policy`、`Cross-Origin-Opener-Policy` 与 **CSP（Report-Only）**；观察无违规后可切换为强制模式。由 nginx 直接托管的前端静态资源不受后端中间件覆盖，需要在 nginx 侧配置同等响应头。
 - **API 文档**：`/docs`、`/redoc`、`/openapi.json` 生产默认关闭（`WHS_ENABLE_DOCS=1` 开启）。
 - **Markdown 上传**：要求 permission ≥ 1，文件存 `data/markdown_upload/`；维基上传仍要求 permission ≥ 2，文件存 `data/wiki_upload/`；两处共用同一套类型 / 大小白名单，落盘前校验每用户配额（总计 10GiB、每月 1GiB，owner 不限），落盘后登记上传台账。
-- **仓库内容**：`whitelist_api`、`online_player_api`、`signup`、`pseudo_mcdr`、`SMTP` 不在版本库中；仓库内没有单元测试框架，自动化校验由 CI（见第 14 节）覆盖前端构建、后端启动冒烟、数据层建库冒烟与 MCDR 插件打包 / 导入检查。
+- **仓库内容**：`whitelist_api`、`online_player_api`、`signup`、`pseudo_mcdr`、`SMTP` 不在版本库中；前端纯函数单测使用 Node 内置 `node --test`（`whs/tests/*.test.js`，`npm test`），其余自动化校验由 CI（见第 14 节）覆盖前端构建、后端启动冒烟、数据层建库冒烟与 MCDR 插件打包 / 导入检查。
+- **维基修订回滚与搜索**：当前 `restore_revision` 不会立即触发 FTS 索引重建，回滚后的标题 / 正文搜索结果要等到下一次触发重建的页面写入或后端重启后才更新。
 - **Markdown 渲染**：LaTeX / mermaid / 代码高亮全部在浏览器端按需加载（`katex` / `mermaid` / `highlight.js` 均在首次出现对应内容时下载分块），不参与首屏；超大 mermaid 图或超长代码块的高亮可能有可感知延迟。mermaid 使用 `securityLevel: strict`，语法错误只在图表位置显示原始源码，不向页面追加错误图、不执行图表脚本。
 - **Markdown 多语言**：通用编辑器已支持 `multilingual`（v-model 为 `{zh,en}` 对象，编辑 / 预览按所选语言、展示跟随站点语言）；系统消息的标题与正文已启用双语（缺失语言回退），个人简介 / 反馈 / 试卷说明等其余字段仍为单语言；维基仍按 `lang` 列在数据库内存双份。
 - **消息双语**：`messages` 表新增 `title_en` / `content_en` 两列，旧库启动时自动迁移、旧消息英文为空（展示回退中文）；定向消息（考试重审 / 通过通知）同样写入双语内容。管理员可在发布 / 编辑对话框补齐英文版本。
@@ -1205,7 +1247,7 @@ python SMTP/mail_server.py
   1. 服务端是 Fabric 1.21.11，BlueMap 要放进 `mods/`，不是 `plugins/`。版本按官方下载页标注的 1.21.11 支持线选（5.x，5.14 及以上），别拿面向 26.x 的最新构建。
   2. 首次启动会生成 `config/bluemap/`。`core.conf` 里 `accept-download` 改成 `true`（要联网下载原版材质）；`maps/world.conf` 里打开 `enable-perspective-view`，地图页固定使用 3D 透视；`enable-flat-view` 可保留但网站不再提供 2D 切换入口；BlueMap 5.x 没有 `display-type` 这个键。`webserver.conf` 里 `enabled` 改成 `true`、`port` 设 8100、`ip` 显式写 `127.0.0.1`，这一项默认是对外监听的。
   3. 第一次启动会全量渲染整张地图，吃 CPU 和磁盘，挑没人玩的时候跑，渲染线程数可以调低。
-  4. nginx 把 `/map3d/` 反代到 `127.0.0.1:8100/`，`proxy_pass` 末尾必须带斜杠，否则路径会多一层 `map3d` 直接 404；同时转发 `Host`、去掉上游的 `X-Frame-Options` 和 CSP 里的 `frame-ancestors`，不然 iframe 会被浏览器拒绝；BlueMap 5.x 的在线玩家是轮询 `players.json`，关掉缓冲可以减少到达延迟。这段放进现有的 `server { listen 31480 ssl; ... }` 里即可。
+  4. nginx 把 `/map3d/` 反代到 `127.0.0.1:8100/`，`proxy_pass` 末尾必须带斜杠，否则路径会多一层 `map3d` 直接 404；同时转发 `Host`、去掉上游的 `X-Frame-Options` 和 CSP 里的 `frame-ancestors`，不然 iframe 会被浏览器拒绝；BlueMap 5.x 的在线玩家是轮询 `players.json`，关掉缓冲可以减少到达延迟。这段放进现有的 HTTPS `server { ... }` 块即可（`listen` 按部署实际端口填写，如示例的 443 或 signup 默认官网地址使用的 31480）。
   5. 代理必须挂鉴权。网站的登录态存在浏览器里，iframe 发请求时不会自己带上，所以后端通过 `/api/map/config` 下发一个 600 秒的 HttpOnly Cookie，nginx 用 `auth_request` 校验。注意 `auth_request` 是**每个子请求**都会触发的，3D 场景一次加载就有几百上千个瓦片和模型请求，不加缓存会把这些全部打到后端，必须按下面的配置给鉴权结果做缓存（通过的结果 60 秒，失败的结果 10 秒）：
 
 ```nginx
@@ -1277,7 +1319,9 @@ location /api/map/ {
 }
 ```
 
-  6. `data/config.json` 的 `map` 段：`bluemap_base` 填 `http://127.0.0.1:8100`，后端拉 settings 和玩家数用；`bluemap_viewer` 填 `/map3d/`，这是浏览器入口，必须是同源路径；`maps` 填真实地图 id，默认 `world`；`start_y` 是地图出生点的地表高度，地图页固定 3D，会在此基础上抬 20 格；站点是 HTTPS，`cookie_secure` 直接设 `true`。
+  6. `data/config.json` 的 `map` 段需手工加入（默认配置不会自动生成）：
+     - `bluemap_base` 填 `http://127.0.0.1:8100`，后端拉 settings 和玩家数用；`bluemap_viewer` 填 `/map3d/`，这是浏览器入口，必须是同源路径；`maps` 填真实地图 id，默认 `["world"]`；`start_y` 是地图出生点的地表高度，地图页固定 3D，会在此基础上抬 20 格。
+     - 其他可选字段：`default`（默认地图）、`timeout`（默认 10）、`cookie_name`（默认 `whs_map`）、`viewer_ttl`（默认 600）、`cookie_secure`（默认 `false`）。站点是 HTTPS 时请把 `map.cookie_secure` 设为 `true`；它与 `auth.cookie_secure` 独立，地图 Cookie 只读取 `map.cookie_secure`。
   7. 改完配置重启后端生效。访问权限卡在 permission ≥ 2，代码里已经处理。
 
 
@@ -1311,16 +1355,16 @@ location /api/map/ {
 
 | 检查名称 | 校验内容 | 本地对应命令 |
 |----------|----------|--------------|
-| `前端 · 依赖安装与生产构建` | `npm ci`（严格按 `package-lock.json`）→ `npm audit --omit=dev --audit-level=high` → `vite build` → 校验 `dist/index.html` 与 JS 产物 | `cd whs && npm ci && npm audit --omit=dev --audit-level=high && npm run build` |
-| `后端 · 启动与接口冒烟` | 全仓 Python 语法编译 → `pip-audit -r backend/requirements.txt` → 真实启动 uvicorn（含 lifespan、7 个数据库连接、MCDR WS 命令服务）→ 检查 `/`、`/api/whs`、未登录 401、错误账密 401、`/api/ai/status` 匿名只返回 `enabled/available`、`/docs` `/redoc` `/openapi.json` 404、维基页面 / 搜索、工程接口离线 / 未登录行为、未知路由 404、错误方法 405 → WS hello token 握手（错误 token 4401）/ `ping` / 未知指令 → 日志无 Traceback | `python .github/scripts/backend_smoke.py` |
-| `数据层 · 建库与增删查冒烟` | 考试 YAML 解析（合法 / 非法用例）、轨交路线图数据校验（引用 / 坐标 / 颜色 / 缺字段等非法用例）、`§` 颜色代码剥离、**七个** SQLite 库建表与增删查改（含 `uploads` 台账、`alt_creations`、`token_version` 迁移、`SecurityDatabase` 安全表）、维基欢迎页种子与搜索、乐观锁 / 重定向等行为 | `python .github/scripts/data_smoke.py` |
-| `MCDR 插件 · 清单 / 导入 / 打包校验` | `mcdreforged pack` 校验插件清单并生成 `.mcdr` → 用最小桩模块替代未入库依赖后导入插件 → 检查命令表、`tick query` / `list` 解析函数、工程桥接（signup 桩：缺失提示 / 创建 / 认领 / 完成 / 更新 / 删除 / 错误码）与打包产物内容 | 先安装 `mcdreforged` + `websockets`，再 `python .github/scripts/mcdr_check.py --packed <pack 输出目录>` |
+| `前端 · 依赖安装与生产构建` | `npm ci`（严格按 `package-lock.json`）→ `npm audit --omit=dev --audit-level=high` → `npm test`（Node 内置单测）→ `vite build` → 校验 `dist/index.html` 与 JS 产物 | `(cd whs && npm ci --no-audit --no-fund && npm audit --omit=dev --audit-level=high && npm test && npm run build)` |
+| `后端 · 启动与接口冒烟` | `backend/`、`data/`、`mcdr2web` 源码及根目录运维脚本的 Python 语法编译 → `pip-audit -r backend/requirements.txt` → 真实启动 uvicorn（含 lifespan、8 个数据库连接 / 7 个库文件、MCDR WS 命令服务）→ 检查 `/`、`/api/whs`、未登录 401、错误账密 401、`/api/ai/status` 匿名只返回 `enabled/available`、`/docs` `/redoc` `/openapi.json` 404、维基页面 / 搜索、轨交路线图公开只读 / 未登录 401、工程接口离线 / 未登录行为、未知路由 404、错误方法 405 → WS hello token 握手（错误 token 4401）/ `ping` / 未知指令 → 日志无 Traceback | 安装后端依赖与 `pip-audit` 后：`pip-audit -r backend/requirements.txt && python .github/scripts/backend_smoke.py` |
+| `数据层 · 建库与增删查冒烟` | 考试 YAML 解析（合法 / 非法用例）、轨交路线图数据校验（引用 / 坐标 / 颜色 / 缺字段等非法用例）、`§` 颜色代码剥离、**七个** SQLite 库文件（八个连接实例）的建表与增删查改（含 `uploads` 台账、`alt_creations`、`token_version` 迁移、`SecurityDatabase` 安全表）、维基欢迎页种子与搜索、乐观锁 / 重定向等行为 | `python .github/scripts/data_smoke.py` |
+| `MCDR 插件 · 清单 / 导入 / 打包校验` | `mcdreforged pack` 校验插件清单并生成 `.mcdr` → 用最小桩模块替代未入库依赖后导入插件 → 检查命令表、`tick query` / `list` 解析函数、工程桥接（signup 桩：缺失提示 / 创建 / 认领 / 完成 / 更新 / 删除 / 错误码）与打包产物内容 | 先安装 `mcdreforged` + `websockets`，再 `python -m mcdreforged pack -i mcdr_connecter_plugin -o dist-mcdr && python .github/scripts/mcdr_check.py --packed dist-mcdr` |
 
 ### 14.4 本地复跑与副作用
 
 ```bash
 # 前端
-cd whs && npm ci && npm audit --omit=dev --audit-level=high && npm run build
+(cd whs && npm ci --no-audit --no-fund && npm audit --omit=dev --audit-level=high && npm test && npm run build)
 
 # 后端（需先安装 backend/requirements.txt；Windows 本地会跳过「优雅关闭」日志断言）
 python -m pip install pip-audit
