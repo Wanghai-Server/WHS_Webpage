@@ -327,16 +327,12 @@ async def verify_register_email(payload: dict = Body(...), request: Request = No
     """注册第一步：校验邮箱验证码，通过后在内存暂存一次性注册凭证（不写数据库）。
 
     验证码错误累计 5 次后锁定该邮箱 1 小时（发送与校验都会拒绝）；
-    接口按 IP 限流并要求人机验证，防止被匿名刷（M-10）。
+    接口按 IP 限流。人机验证仅在发送验证码时校验，避免重复消耗。
     """
     if request is not None:
         ip = client_ip(request)
         if not register_email_limiter.allow(f"register:{ip}"):
             return _error_response("register_rate_limited", 429)
-
-    hcaptcha_response = payload.get("hcaptcha_response") or ""
-    if not await _verify_hcaptcha(hcaptcha_response):
-        return _error_response("captcha_invalid", 400)
 
     email = (payload.get("email") or "").strip()
     code = (payload.get("code") or "").strip()
